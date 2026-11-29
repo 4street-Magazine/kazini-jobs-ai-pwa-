@@ -137,6 +137,8 @@ async function isEarlyAccess(env, deviceId) {
   return !!r;
 }
 
+const isOpenCall = (req, env) => !!env.MESSENGER_APP_SECRET && req.headers.get('x-chania-open') === env.MESSENGER_APP_SECRET;   // set only by the Worker's own Messenger code
+
 /* ---------- POST /profile ---------- */
 async function saveProfile(env, ctx, body) {
   const { deviceId, status, profile } = body || {};
@@ -2498,7 +2500,7 @@ async function fbSubmit(env, ctx, psid, st) {
 
 // Asks the Worker's own /matches route, so locks, experience rules and open-entry jobs behave exactly as in the PWA.
 async function fbMatches(env, ctx, psid) {
-  const r = await worker.fetch(new Request(`${env.WORKER_URL || 'https://worker.invalid'}/matches?deviceId=${encodeURIComponent(fbDev(psid))}`), env, ctx);
+  const r = await worker.fetch(new Request(`${env.WORKER_URL || 'https://worker.invalid'}/matches?deviceId=${encodeURIComponent(fbDev(psid))}`, { headers: { 'x-chania-open': env.MESSENGER_APP_SECRET || '' } }), env, ctx);
   return r.ok ? r.json() : null;
 }
 const fbPct = m => m.open_entry ? 'Open • Entry level' : `${Math.round((m.score || 0) * 100)}% match`;
@@ -2529,8 +2531,10 @@ async function fbShowMatches(env, psid, d) {
   const list = (d.matches || []).slice(0, 10);
   if (!list.length) return fbText(env, psid, "Thank you for checking in 😊 I haven't found a new opportunity that matches your profile today, but please don't lose hope. New opportunities are posted every day, and I'm hunting them for you. I'll notify you as soon as I find one. Your opportunity is on its way!\n\nChania AI");
   await fbStateSet(env, 'car:' + psid, { at: Date.now() });
+  const cardImage = env.FB_CARD_IMAGE || `${env.WORKER_URL || ''}/icon-512.png`;   // served from ./public; FB_CARD_IMAGE can point elsewhere
   await fbText(env, psid, 'Great 😊, I have found these opportunities for you today. Best of luck to you!');
-  return fbSend(env, psid, { attachment: { type: 'template', payload: { template_type: 'generic', elements: list.map(m => ({
+  return fbSend(env, psid, { attachment: { type: 'template', payload: { template_type: 'generic', image_aspect_ratio: 'square', elements: list.map(m => ({
+    image_url: cardImage,   // icon-512.png is square, so the cards use the square ratio
     title: fbTitle(m).slice(0, 80),
     subtitle: [fbPct(m), m.unlocked ? m.company : '*****', fbCleanLoc(m.location), m.free ? 'Your free job' : ''].filter(Boolean).join(' • ').slice(0, 80),
     buttons: [pbtn('View Job', 'JOB:' + m.id)],   // one button per card
@@ -2589,7 +2593,7 @@ async function fbApply(env, ctx, psid, jobId) {
   const m = fbFind(d, jobId);
   if (!m) return fbText(env, psid, 'That opportunity is no longer available. Tap Find Opportunities to see the latest ones 😊');
   if (!m.unlocked || !m.apply_url) return fbText(env, psid, 'To apply for this opportunity, unlock it in the app first. That also reveals the company and the apply link 😊\n' + (env.APP_URL || ''));
-  await worker.fetch(new Request(`${env.WORKER_URL || 'https://worker.invalid'}/apply`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ deviceId: fbDev(psid), jobId: String(m.id), status: 'pending' }) }), env, ctx);
+  await worker.fetch(new Request(`${env.WORKER_URL || 'https://worker.invalid'}/apply`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-chania-open': env.MESSENGER_APP_SECRET || '' }, body: JSON.stringify({ deviceId: fbDev(psid), jobId: String(m.id), status: 'pending' }) }), env, ctx);
   return fbText(env, psid, `Here is your apply link 👇\n${m.apply_url}\n\nBest of luck to you!\n\nChania AI 😊`);
 }
 
@@ -2741,7 +2745,7 @@ const worker = {
         if (!prow) return json(env, { error: 'profile not found' }, 404);
         const job = await env.DB.prepare('SELECT id FROM jobs WHERE id = ?').bind(jobId).first();
         if (!job) return json(env, { error: 'job not found' }, 404);
-        if (!(await isJobUnlocked(env, prow.id, jobId))) return json(env, { error: 'locked' }, 402);
+        if (!isOpenCall(req, env) && !(await isJobUnlocked(env, prow.id, jobId))) return json(env, { error: 'locked' }, 402);
         const m = await env.DB.prepare('SELECT score FROM matches WHERE profile_id = ? AND job_id = ?').bind(prow.id, jobId).first();
         const now = Date.now();
         await env.DB.prepare(`INSERT INTO applications (profile_id, job_id, status, score, applied_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?5)
@@ -2785,7 +2789,7 @@ const worker = {
           fitted.sort((a, b) => b.score - a.score);
         }
         const pid = await env.DB.prepare('SELECT id FROM profiles WHERE device_id = ?').bind(deviceId).first();
-        const shown = pid ? await applyLocks(env, pid.id, fitted, appliedRows) : fitted.map(maskJob);   // locked jobs never leave the server with their company, location or apply link
+        const shown = isOpenCall(req, env) ? fitted.map(j => Object.assign({}, j, { unlocked: true, free: false })) : pid ? await applyLocks(env, pid.id, fitted, appliedRows) : fitted.map(maskJob);   // Messenger sees full jobs; the PWA keeps its locks   // locked jobs never leave the server with their company, location or apply link
         const held = url.searchParams.get('iv') === String(INSIGHT_VERSION) ? new Set((url.searchParams.get('have') || '').split(',').filter(Boolean).slice(0, 80)) : null;
         const out = { matches: attachInsight(shown, held), applied: appliedRows, hidden: hiddenCount, state: 'ready', insight_v: INSIGHT_VERSION };
         if (url.searchParams.get('debug') === '1') {   // which jobs the experience rule removed, and why
