@@ -2516,7 +2516,8 @@ async function fbFindOpps(env, ctx, psid, st) {
 }
 
 const FB_LINE = '━━━━━━━━━━━━━━';
-const fbBox = t => `${FB_LINE}\n ${fbBold(String(t).toUpperCase())}\n${FB_LINE}`;   // boxed section heading
+const fbCase = t => { t = String(t || '').trim(); if (t && t === t.toUpperCase()) t = t.toLowerCase(); return t.charAt(0).toUpperCase() + t.slice(1); };   // normal case: "ABOUT THE JOB" -> "About the job"
+const fbBox = t => `${FB_LINE}\n ${fbBold(fbCase(t))}\n${FB_LINE}`;   // boxed section heading, in normal case like the job title
 const fbTick = title => /requirement|qualif|skill|must|need|looking for/i.test(String(title || '')) ? '✅  ' : '•  ';
 const fbHead = t => `━━  ${fbBold(String(t).toUpperCase())}  ━━`;   // section heading
 const fbCleanLoc = x => String(x || '').replace(/\s*County\b/i, '').trim();
