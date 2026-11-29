@@ -2517,7 +2517,7 @@ async function fbFindOpps(env, ctx, psid, st) {
 
 const FB_LINE = '━━━━━━━━━━━━━━';
 const fbBox = t => `${FB_LINE}\n ${fbBold(String(t).toUpperCase())}\n${FB_LINE}`;   // boxed section heading
-const fbTick = title => /requirement|qualif|skill|must|need|looking for/i.test(String(title || '')) ? '✅  ' : '▸  ';
+const fbTick = title => /requirement|qualif|skill|must|need|looking for/i.test(String(title || '')) ? '✅  ' : '•  ';
 const fbHead = t => `━━  ${fbBold(String(t).toUpperCase())}  ━━`;   // section heading
 const fbCleanLoc = x => String(x || '').replace(/\s*County\b/i, '').trim();
 const fbTitle = m => (m.unlocked ? (m.title || 'Opportunity') : ((m.insight && m.insight.role_label) || genericTitle(m.title)));   // locked jobs never show the real title
@@ -2587,7 +2587,7 @@ async function fbJobDetails(env, ctx, psid, jobId) {
   const agoLine = fbAgo(m.posted_at);
   // no banner: the details bubble opens with the job title, then company • location
   const blocks = [];
-  blocks.push([fbBold(fbTitle(m)), where, scoreLine, salLine, agoLine].filter(Boolean).join('\n'));   // one block, no blank line between the lines
+  blocks.push(fbBold(fbTitle(m)) + '\n\n' + [where, scoreLine, salLine, agoLine].filter(Boolean).join('\n'));   // a blank line under the title, then the details close together
   if (ins && Array.isArray(ins.sections) && ins.sections.length) {
     for (const sec of ins.sections) blocks.push(fbBox(sec.title || 'About the job') + '\n\n' + (sec.items ? sec.items.map(i => fbTick(sec.title) + i).join('\n') : (sec.paragraphs || []).join('\n\n')));
   } else blocks.push(fbBox('About the job') + '\n\n' + (clean(m.description || '') || 'No description provided.').slice(0, 1500));
