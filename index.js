@@ -2265,6 +2265,84 @@ button.pr{background:var(--or);border-color:var(--or);color:#fff}
 })();
 </script></body></html>`;
 
+/* ---------- Messenger chatbot ---------- */
+// Secrets (set with `npx wrangler secret put NAME`): MESSENGER_VERIFY_KEY, MESSENGER_PAGE_TOKEN, MESSENGER_APP_SECRET.
+const graphUrl = (env, path) => `https://graph.facebook.com/${env.GRAPH_VERSION || 'v21.0'}/${path}`;
+
+async function fbSignatureOk(env, req, raw) {
+  if (!env.MESSENGER_APP_SECRET) { console.error('messenger: MESSENGER_APP_SECRET not set, rejecting event'); return false; }
+  const header = req.headers.get('X-Hub-Signature-256') || '';
+  if (!header.startsWith('sha256=')) return false;
+  const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(env.MESSENGER_APP_SECRET), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const mac = new Uint8Array(await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(raw)));
+  const expected = [...mac].map(b => b.toString(16).padStart(2, '0')).join('');
+  const got = header.slice(7);
+  if (got.length !== expected.length) return false;
+  let diff = 0; for (let i = 0; i < got.length; i++) diff |= got.charCodeAt(i) ^ expected.charCodeAt(i);   // constant-time compare
+  return diff === 0;
+}
+
+async function fbSend(env, psid, message) {
+  if (!env.MESSENGER_PAGE_TOKEN) { console.error('messenger: MESSENGER_PAGE_TOKEN not set, cannot reply'); return false; }
+  const res = await fetch(graphUrl(env, 'me/messages') + `?access_token=${encodeURIComponent(env.MESSENGER_PAGE_TOKEN)}`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ recipient: { id: psid }, messaging_type: 'RESPONSE', message }),
+  });
+  if (!res.ok) console.error('messenger send failed', res.status, (await res.text()).slice(0, 300));
+  return res.ok;
+}
+
+async function fbFirstName(env, psid) {
+  try {
+    const res = await fetch(graphUrl(env, psid) + `?fields=first_name&access_token=${encodeURIComponent(env.MESSENGER_PAGE_TOKEN || '')}`);
+    if (res.ok) { const d = await res.json(); if (d && d.first_name) return d.first_name; }
+  } catch (e) { /* fall back to a plain greeting */ }
+  return 'there';
+}
+
+const FB_MENU = [
+  { type: 'postback', title: 'Find Opportunities', payload: 'FIND_OPPS' },
+  { type: 'postback', title: 'My Profile', payload: 'MY_PROFILE' },
+];
+
+async function fbWelcome(env, psid) {
+  const name = await fbFirstName(env, psid);
+  return fbSend(env, psid, { attachment: { type: 'template', payload: { template_type: 'button', text: `Hi ${name} 👋, how can I help you today?`, buttons: FB_MENU } } });
+}
+
+async function fbHandleEvent(env, ev) {
+  const psid = ev.sender && ev.sender.id;
+  if (!psid) return;
+  const payload = ev.postback ? ev.postback.payload : (ev.message && ev.message.quick_reply ? ev.message.quick_reply.payload : null);
+  if (payload === 'FIND_OPPS') {
+    // TODO: link this PSID to a profile (device_id = 'fb:' + psid), run onboarding if none, then send the matches carousel.
+    return fbSend(env, psid, { text: 'Great 😊, I have found these opportunities for you today. Best of luck to you!' });
+  }
+  if (payload === 'MY_PROFILE') {
+    // TODO: show the profile summary, reusing the PWA onboarding script for new users.
+    return fbSend(env, psid, { text: 'Let us set up your profile 😊' });
+  }
+  if (payload === 'GET_STARTED' || ev.message || ev.postback) return fbWelcome(env, psid);   // any other message or first contact: show the welcome with the two buttons
+}
+
+async function handleMessengerVerify(url, env) {
+  const ok = url.searchParams.get('hub.mode') === 'subscribe' && env.MESSENGER_VERIFY_KEY && url.searchParams.get('hub.verify_token') === env.MESSENGER_VERIFY_KEY;
+  return ok ? new Response(url.searchParams.get('hub.challenge') || '', { status: 200, headers: { 'Content-Type': 'text/plain' } }) : new Response('Forbidden', { status: 403 });
+}
+
+async function handleMessengerEvents(req, env, ctx) {
+  const raw = await req.text();
+  if (!(await fbSignatureOk(env, req, raw))) return new Response('Forbidden', { status: 403 });
+  let body; try { body = JSON.parse(raw); } catch (e) { return new Response('Bad Request', { status: 400 }); }
+  if (body.object === 'page') {
+    for (const entry of body.entry || []) for (const ev of entry.messaging || []) {
+      if (ev.message && ev.message.is_echo) continue;   // our own outgoing messages
+      ctx.waitUntil(fbHandleEvent(env, ev).catch(e => console.error('messenger event failed', String((e && e.message) || e))));
+    }
+  }
+  return new Response('EVENT_RECEIVED', { status: 200 });   // answer fast: Meta retries slow webhooks
+}
+
 export default {
   async fetch(req, env, ctx) {
     const url = new URL(req.url);
@@ -2568,6 +2646,8 @@ export default {
         if (detail) return json(env, { error: 'embedding failed', detail, processed: 0, remaining: left ? left.n : null }, 500);   // the real reason, for the admin only
         return json(env, { processed: results.length, remaining: left ? left.n : null });
       }
+      if (url.pathname === '/messenger/webhook' && req.method === 'GET') return handleMessengerVerify(url, env);
+      if (url.pathname === '/messenger/webhook' && req.method === 'POST') return handleMessengerEvents(req, env, ctx);
       return json(env, { error: 'not found' }, 404);
     } catch (e) {
       console.error(e);
