@@ -2515,6 +2515,9 @@ async function fbFindOpps(env, ctx, psid, st) {
   return fbShowMatches(env, psid, d);
 }
 
+const FB_LINE = '━━━━━━━━━━━━━━';
+const fbBox = t => `${FB_LINE}\n ${fbBold(String(t).toUpperCase())}\n${FB_LINE}`;   // boxed section heading
+const fbTick = title => /requirement|qualif|skill|must|need|looking for/i.test(String(title || '')) ? '✅  ' : '▸  ';
 const fbHead = t => `━━  ${fbBold(String(t).toUpperCase())}  ━━`;   // section heading
 const fbCleanLoc = x => String(x || '').replace(/\s*County\b/i, '').trim();
 const fbTitle = m => (m.unlocked ? (m.title || 'Opportunity') : ((m.insight && m.insight.role_label) || genericTitle(m.title)));   // locked jobs never show the real title
@@ -2582,11 +2585,12 @@ async function fbJobDetails(env, ctx, psid, jobId) {
   blocks.push([fbBold(fbTitle(m)), [m.unlocked ? m.company : '*****', fbCleanLoc(m.location)].filter(Boolean).join('  •  ')].filter(Boolean).join('\n'));
   blocks.push([m.open_entry ? 'Job type: Open, entry level' : `Match score: ${Math.round((m.score || 0) * 100)}%`, `${sal ? (sal.est ? 'Est. salary: ' : 'Salary: ') + sal.text : 'Salary: not listed'}`, fbAgo(m.posted_at)].filter(Boolean).join('\n'));
   if (ins && Array.isArray(ins.sections) && ins.sections.length) {
-    for (const sec of ins.sections) blocks.push(fbHead(sec.title || 'About the job') + '\n\n' + (sec.items ? sec.items.map(i => '▸  ' + i).join('\n') : (sec.paragraphs || []).join('\n\n')));
-  } else blocks.push(fbHead('About the job') + '\n\n' + (clean(m.description || '') || 'No description provided.').slice(0, 1500));
-  if (pts.length) blocks.push(fbHead('Why this job matches you') + '\n\n' + pts.map(x => '▸  ' + x).join('\n'));
-  await fbSend(env, psid, { attachment: { type: 'image', payload: { url: env.FB_CARD_IMAGE || `${env.WORKER_URL || ''}/icon-512.png`, is_reusable: true } } });   // the details start with the icon
+    for (const sec of ins.sections) blocks.push(fbBox(sec.title || 'About the job') + '\n\n' + (sec.items ? sec.items.map(i => fbTick(sec.title) + i).join('\n') : (sec.paragraphs || []).join('\n\n')));
+  } else blocks.push(fbBox('About the job') + '\n\n' + (clean(m.description || '') || 'No description provided.').slice(0, 1500));
+  // a small wide banner (set FB_BANNER_IMAGE to a 1.91:1 image); with none set, no image is sent
+  if (env.FB_BANNER_IMAGE) await fbSend(env, psid, { attachment: { type: 'template', payload: { template_type: 'generic', image_aspect_ratio: 'horizontal', elements: [{ title: 'Chania AI', image_url: env.FB_BANNER_IMAGE }] } } }).catch(() => {});
   for (const c of fbChunks(blocks.join('\n\n'))) await fbText(env, psid, c);
+  if (pts.length) await fbText(env, psid, fbBox('Why this job matches you') + '\n\n' + pts.map(x => '✅  ' + x).join('\n'));   // its own bubble
   return fbButtons(env, psid, 'Ready to apply?', [pbtn('Apply Job', 'APPLY:' + m.id)]);
 }
 
@@ -2595,73 +2599,132 @@ const PDF_W = [278,278,355,556,556,889,667,191,333,333,389,584,278,333,278,278,5
 const PDF_WIN = { '•': 0x95, '–': 0x96, '—': 0x97, '‘': 0x91, '’': 0x92, '“': 0x93, '”': 0x94, '…': 0x85, '\u00a0': 0x20 };
 const pdfBytes = str => Array.from(String(str)).map(ch => { const c = ch.codePointAt(0); return PDF_WIN[ch] || (c >= 32 && c < 256 ? c : (c === 9 || c === 10 ? 32 : 63)); });
 
-function fbPdf(blocks) {
-  const PW = 595, PH = 842, M = 52, W = PW - 2 * M;
-  const pages = [[]]; let y = PH - M;
+/* One PDF engine, three layouts that mirror the PWA templates: 0 Editorial (serif, centred), 1 Sidebar (tinted left column), 2 Modern (colour header band) */
+function pdfDoc(T) {
+  const PW = 595, PH = 842, M = 46, SB = 176;
+  const serif = T === 0, F = serif ? ['F3', 'F4'] : ['F1', 'F2'];
+  const ACC = [[0.1, 0.1, 0.1], [0.1, 0.3, 0.42], [0.93, 0.36, 0.04]][T], INK = [0.12, 0.12, 0.14], GRAY = [0.4, 0.42, 0.46];
+  const pages = [];
   const esc = s => pdfBytes(s).map(b => { const c = String.fromCharCode(b); return c === '(' || c === ')' || c === '\\' ? '\\' + c : c; }).join('');
-  const wid = (s, sz, bold) => pdfBytes(s).reduce((w, b) => w + (b >= 32 && b <= 126 ? PDF_W[b - 32] : b === 0x95 ? 350 : 556), 0) * sz / 1000 * (bold ? 1.06 : 1);
+  const wid = (s, sz, bold) => pdfBytes(s).reduce((w, b) => w + (b >= 32 && b <= 126 ? PDF_W[b - 32] : b === 0x95 ? 350 : 556), 0) * sz / 1000 * (bold ? 1.06 : 1) * (serif ? 0.93 : 1);
   const wrap = (text, sz, bold, width) => {
     const lines = []; let cur = '';
     for (const w of String(text).split(/\s+/).filter(Boolean)) { const t = cur ? cur + ' ' + w : w; if (!cur || wid(t, sz, bold) <= width) cur = t; else { lines.push(cur); cur = w; } }
     if (cur) lines.push(cur); return lines;
   };
-  const need = h => { if (y - h < M) { pages.push([]); y = PH - M; } };
-  const put = (txt, x, sz, bold, gray) => pages[pages.length - 1].push(`BT /${bold ? 'F2' : 'F1'} ${sz} Tf ${gray ? '0.35 g' : '0 g'} ${x} ${y.toFixed(1)} Td (${esc(txt)}) Tj ET`);
-  const rule = () => pages[pages.length - 1].push(`0.75 G 0.7 w ${M} ${y.toFixed(1)} m ${PW - M} ${y.toFixed(1)} l S`);
-  for (const b of blocks) {
-    if (b.t === 'gap') { y -= b.h || 8; continue; }
-    const sz = b.sz || 10, lh = sz * 1.5, ind = b.t === 'li' ? 14 : 0;
-    if (b.t === 'h2') { need(40); y -= 6; }
-    const lines = wrap(b.text, sz, !!b.bold, W - ind);
-    lines.forEach((ln, i) => {
-      need(lh + (b.t === 'h2' ? 8 : 0)); y -= lh;
-      if (b.t === 'li' && i === 0) put('•', M + 2, sz, false);
-      put(ln, M + ind, sz, !!b.bold, !!b.gray);
+  const fill = c => `${c[0]} ${c[1]} ${c[2]} rg`, strokeC = c => `${c[0]} ${c[1]} ${c[2]} RG`;
+  const op = x => pages[pages.length - 1].push(x);
+  const newPage = () => { pages.push([]); if (T === 1) op(`0.93 0.95 0.97 rg 0 0 ${SB} ${PH} re f`); };
+  newPage();
+  const main = T === 1 ? { x: SB + 26, w: PW - SB - 26 - M, y: PH - M } : { x: M, w: PW - 2 * M, y: PH - M };
+  const side = { x: 20, w: SB - 40, y: PH - M };
+  const text = (col, s, o = {}) => {
+    const sz = o.sz || 10, lh = sz * 1.45, ind = o.ind || 0, font = F[o.bold ? 1 : 0];
+    wrap(s, sz, !!o.bold, col.w - ind).forEach((ln, i) => {
+      if (col === main && col.y - lh < M) { newPage(); col.y = PH - M; }
+      if (col.y - lh < 20) return;
+      col.y -= lh;
+      if (o.bullet && i === 0) op(`BT /${F[0]} ${sz} Tf ${fill(ACC)} ${col.x} ${col.y.toFixed(1)} Td (${esc('•')}) Tj ET`);
+      const x = o.center ? col.x + (col.w - wid(ln, sz, !!o.bold)) / 2 : col.x + ind;
+      op(`BT /${font} ${sz} Tf ${fill(o.color || INK)} ${x.toFixed(1)} ${col.y.toFixed(1)} Td (${esc(ln)}) Tj ET`);
     });
-    if (b.t === 'h2') { y -= 3; rule(); y -= 3; }
+  };
+  const gap = (col, h) => { col.y -= h; };
+  const rule = (col, c, w = 0.8) => op(`${strokeC(c)} ${w} w ${col.x} ${col.y.toFixed(1)} m ${col.x + col.w} ${col.y.toFixed(1)} l S`);
+  const heading = (col, title) => {
+    if (col === main && col.y < M + 50) { newPage(); col.y = PH - M; }
+    gap(col, 8);
+    text(col, title.toUpperCase(), { sz: col === side ? 9 : 10.5, bold: 1, color: T === 0 ? INK : ACC });
+    gap(col, 2); rule(col, T === 0 ? INK : T === 1 ? ACC : [0.85, 0.85, 0.88], T === 0 ? 0.8 : 0.9); gap(col, 3);
+  };
+  const band = (name, sub) => {   // Modern: colour band across the top of page 1
+    op(`${fill(ACC)} 0 ${PH - 96} ${PW} 96 re f`);
+    op(`BT /${F[1]} 24 Tf 1 g ${M} ${PH - 48} Td (${esc(name)}) Tj ET`);
+    if (sub) op(`BT /${F[0]} 10 Tf 1 g ${M} ${PH - 70} Td (${esc(sub)}) Tj ET`);
+    main.y = PH - 96 - 14;
+  };
+  const finish = () => {
+    const objs = ['<< /Type /Catalog /Pages 2 0 R >>', `<< /Type /Pages /Kids [${pages.map((_, i) => `${7 + 2 * i} 0 R`).join(' ')}] /Count ${pages.length} >>`,
+      ...['Helvetica', 'Helvetica-Bold', 'Times-Roman', 'Times-Bold'].map(f => `<< /Type /Font /Subtype /Type1 /BaseFont /${f} /Encoding /WinAnsiEncoding >>`)];
+    pages.forEach((ops, i) => {
+      const content = ops.join('\n');
+      objs.push(`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${PW} ${PH}] /Resources << /Font << /F1 3 0 R /F2 4 0 R /F3 5 0 R /F4 6 0 R >> >> /Contents ${8 + 2 * i} 0 R >>`);
+      objs.push(`<< /Length ${content.length} >>\nstream\n${content}\nendstream`);
+    });
+    let out = '%PDF-1.4\n'; const offs = [];
+    objs.forEach((o, i) => { offs.push(out.length); out += `${i + 1} 0 obj\n${o}\nendobj\n`; });
+    const xref = out.length;
+    out += `xref\n0 ${objs.length + 1}\n0000000000 65535 f \n` + offs.map(o => String(o).padStart(10, '0') + ' 00000 n \n').join('') + `trailer\n<< /Size ${objs.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF`;
+    const bytes = new Uint8Array(out.length); for (let i = 0; i < out.length; i++) bytes[i] = out.charCodeAt(i) & 255;
+    return bytes;
+  };
+  return { main, side, text, gap, rule, heading, band, finish, ACC, GRAY, INK, PW, PH, M };
+}
+const fbTpl = d => (Number.isInteger(d.template) && d.template >= 0 ? d.template : 0) % 3;   // the template saved with the docs, so the PDF matches the PWA
+
+// The same sections and order as the PWA's CV, drawn in the template the docs were generated with
+function fbCvPdf(d) {
+  const T = fbTpl(d), P = pdfDoc(T), { main, side, text, gap, rule, heading, GRAY } = P;
+  const name = d.name || 'Your Name';
+  const cred = (d.education || []).map(x => [x.qualification, x.institution, x.period].filter(Boolean).join(', ')).concat(d.certifications || []);
+  const sections = col => {
+    if (d.summary) { heading(col, 'Summary'); text(col, d.summary); }
+    if ((d.experience || []).length) {
+      heading(col, 'Key Professional Experience');
+      d.experience.forEach(e => {
+        text(col, [[e.role, e.company].filter(Boolean).join(', '), e.period ? `(${e.period})` : ''].filter(Boolean).join(' '), { bold: 1 });
+        (e.points || []).forEach(x => text(col, x, { bullet: 1, ind: 12, sz: 9.5 })); gap(col, 5);
+      });
+    }
+    if (d.projects) { heading(col, 'Projects'); text(col, d.projects); }
+    if ((d.achievements || []).length) { heading(col, 'Achievements'); d.achievements.forEach(x => text(col, x, { bullet: 1, ind: 12, sz: 9.5 })); }
+  };
+  if (T === 1) {   // Sidebar: contact, skills, education, languages on the left; name, summary, experience on the right
+    text(main, name, { sz: 22, bold: 1, color: P.ACC });
+    if (d.headline) text(main, d.headline, { sz: 11, color: GRAY });
+    gap(main, 4); sections(main);
+    if (d.contact || d.email) { heading(side, 'Contact'); if (d.contact) text(side, d.contact, { sz: 9 }); if (d.email) text(side, d.email, { sz: 9 }); }
+    if ((d.skills || []).length) { heading(side, 'Skills'); d.skills.forEach(x => text(side, x, { sz: 9, bullet: 1, ind: 10 })); }
+    if (cred.length) { heading(side, 'Education'); cred.forEach(x => { text(side, x, { sz: 9 }); gap(side, 3); }); }
+    if ((d.languages || []).length) { heading(side, 'Languages'); text(side, d.languages.join(', '), { sz: 9 }); }
+  } else {
+    const sub = [d.headline, d.contact, d.email].filter(Boolean).join('  •  ');
+    if (T === 0) { text(main, name, { sz: 24, bold: 1, center: 1 }); if (sub) text(main, sub, { sz: 10, color: GRAY, center: 1 }); gap(main, 4); rule(main, P.INK, 1.2); }
+    else P.band(name, sub);
+    if (d.summary) { heading(main, 'Summary'); text(main, d.summary); }
+    if ((d.skills || []).length) { heading(main, 'Skills'); text(main, d.skills.join(', ')); }
+    if ((d.experience || []).length) {
+      heading(main, 'Key Professional Experience');
+      d.experience.forEach(e => {
+        text(main, [[e.role, e.company].filter(Boolean).join(', '), e.period ? `(${e.period})` : ''].filter(Boolean).join(' '), { bold: 1 });
+        (e.points || []).forEach(x => text(main, x, { bullet: 1, ind: 12, sz: 9.5 })); gap(main, 5);
+      });
+    }
+    if (cred.length) { heading(main, 'Education & Credentials'); cred.forEach(x => text(main, x, { bullet: 1, ind: 12, sz: 9.5 })); }
+    if (d.projects) { heading(main, 'Projects'); text(main, d.projects); }
+    if ((d.achievements || []).length) { heading(main, 'Achievements'); d.achievements.forEach(x => text(main, x, { bullet: 1, ind: 12, sz: 9.5 })); }
+    if ((d.languages || []).length) { heading(main, 'Languages'); text(main, d.languages.join(', ')); }
   }
-  const objs = ['<< /Type /Catalog /Pages 2 0 R >>', `<< /Type /Pages /Kids [${pages.map((_, i) => `${5 + 2 * i} 0 R`).join(' ')}] /Count ${pages.length} >>`,
-    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>', '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>'];
-  pages.forEach((ops, i) => {
-    const content = ops.join('\n');
-    objs.push(`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${PW} ${PH}] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents ${6 + 2 * i} 0 R >>`);
-    objs.push(`<< /Length ${content.length} >>\nstream\n${content}\nendstream`);
-  });
-  let out = '%PDF-1.4\n'; const offs = [];
-  objs.forEach((o, i) => { offs.push(out.length); out += `${i + 1} 0 obj\n${o}\nendobj\n`; });
-  const xref = out.length;
-  out += `xref\n0 ${objs.length + 1}\n0000000000 65535 f \n` + offs.map(o => String(o).padStart(10, '0') + ' 00000 n \n').join('') + `trailer\n<< /Size ${objs.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF`;
-  const bytes = new Uint8Array(out.length); for (let i = 0; i < out.length; i++) bytes[i] = out.charCodeAt(i) & 255;
-  return bytes;
+  return P.finish();
 }
 
-// The same sections and order as the PWA's CV and cover letter (cvHtml / coverHtml)
-function fbCvBlocks(d) {
-  const B = [{ t: 'p', text: d.name || 'Your Name', sz: 20, bold: 1 }];
-  const sub = [d.headline, d.contact, d.email].filter(Boolean).join('  •  '); if (sub) B.push({ t: 'p', text: sub, sz: 10, gray: 1 });
-  B.push({ t: 'gap', h: 6 });
-  const sec = (title, fn) => { B.push({ t: 'h2', text: title.toUpperCase(), sz: 10.5, bold: 1 }); fn(); B.push({ t: 'gap', h: 4 }); };
-  if (d.summary) sec('Summary', () => B.push({ t: 'p', text: d.summary }));
-  if ((d.skills || []).length) sec('Skills', () => B.push({ t: 'p', text: d.skills.join(', ') }));
-  if ((d.experience || []).length) sec('Key Professional Experience', () => d.experience.forEach(e => {
-    B.push({ t: 'p', text: [[e.role, e.company].filter(Boolean).join(', '), e.period ? `(${e.period})` : ''].filter(Boolean).join(' '), bold: 1 });
-    (e.points || []).forEach(x => B.push({ t: 'li', text: x })); B.push({ t: 'gap', h: 4 });
-  }));
-  const cred = (d.education || []).map(x => [x.qualification, x.institution, x.period].filter(Boolean).join(', ')).concat(d.certifications || []);
-  if (cred.length) sec('Education & Credentials', () => cred.forEach(x => B.push({ t: 'li', text: x })));
-  if (d.projects) sec('Projects', () => B.push({ t: 'p', text: d.projects }));
-  if ((d.achievements || []).length) sec('Achievements', () => d.achievements.forEach(x => B.push({ t: 'li', text: x })));
-  if ((d.languages || []).length) sec('Languages', () => B.push({ t: 'p', text: d.languages.join(', ') }));
-  return B;
-}
-function fbCoverBlocks(d) {
-  const c = d.cover || {};
-  const B = [{ t: 'p', text: d.name || '', sz: 16, bold: 1 }];
-  const sub = [d.contact, d.email].filter(Boolean).join('  •  '); if (sub) B.push({ t: 'p', text: sub, sz: 10, gray: 1 });
-  B.push({ t: 'gap', h: 22 }, { t: 'p', text: c.greeting || 'Dear Hiring Manager,', sz: 11 }, { t: 'gap', h: 6 });
-  (c.paragraphs || []).forEach(p => B.push({ t: 'p', text: p, sz: 11 }, { t: 'gap', h: 8 }));
-  B.push({ t: 'p', text: c.closing || 'Sincerely,', sz: 11 }, { t: 'gap', h: 4 }, { t: 'p', text: c.name || d.name || '', sz: 11, bold: 1 });
-  return B;
+// The cover letter in the same template as the CV
+function fbCoverPdf(d) {
+  const T = fbTpl(d), P = pdfDoc(T), { main, side, text, gap, rule, heading, GRAY } = P, c = d.cover || {};
+  const name = d.name || '';
+  if (T === 1) {
+    heading(side, 'Contact'); text(side, name, { sz: 10, bold: 1 }); if (d.contact) text(side, d.contact, { sz: 9 }); if (d.email) text(side, d.email, { sz: 9 });
+    main.y -= 10;
+  } else if (T === 0) {
+    text(main, name, { sz: 20, bold: 1, center: 1 });
+    const sub = [d.contact, d.email].filter(Boolean).join('  •  '); if (sub) text(main, sub, { sz: 10, color: GRAY, center: 1 });
+    gap(main, 4); rule(main, P.INK, 1.2); gap(main, 14);
+  } else { P.band(name, [d.contact, d.email].filter(Boolean).join('  •  ')); gap(main, 14); }
+  text(main, c.greeting || 'Dear Hiring Manager,', { sz: 11 }); gap(main, 6);
+  (c.paragraphs || []).forEach(p => { text(main, p, { sz: 11 }); gap(main, 8); });
+  text(main, c.closing || 'Sincerely,', { sz: 11 }); gap(main, 4);
+  text(main, c.name || name, { sz: 11, bold: 1, color: T === 0 ? P.INK : P.ACC });
+  return P.finish();
 }
 const fbDocName = (m, kind) => ((String(m.title || '').replace(/[\\/:*?"<>|\u0000-\u001f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 60).trim()) || 'Job') + (kind === 'cv' ? ' CV.pdf' : ' Cover Letter.pdf');   // same names as the PWA
 
@@ -2690,18 +2753,18 @@ async function fbApply(env, ctx, psid, jobId) {
   if (!docs) return fbText(env, psid, 'I could not prepare your documents right now. Please tap Apply Job again in a moment 🙏');
   await fbOwn(env, '/apply', 'POST', { deviceId: fbDev(psid), jobId: String(m.id), status: 'pending' }).catch(() => {});
   const cvName = fbDocName(m, 'cv'), coverName = fbDocName(m, 'cover'), c = docs.cover || {};
-  await fbSendFile(env, psid, fbPdf(fbCvBlocks(docs)), cvName);
-  await fbSendFile(env, psid, fbPdf(fbCoverBlocks(docs)), coverName);
+  await fbSendFile(env, psid, fbCvPdf(docs), cvName);
+  await fbSendFile(env, psid, fbCoverPdf(docs), coverName);
   if (m.apply_url) {
     // jobs with an apply link: the PWA shows this "ready to complete" preview and sends the person to the employer's portal
     return fbSend(env, psid, { attachment: { type: 'template', payload: { template_type: 'button',
       text: `${fbBold('You are now ready to complete the application.')}\n\nWhen you tap the button below you will be redirected to the employer's portal and complete the application.\n\nWe wish you success. Good luck! 👊`,
-      buttons: [{ type: 'web_url', title: 'Complete Application', url: m.apply_url }, pbtn('I Have Applied', 'APPLIED:' + m.id)] } } });
+      buttons: [{ type: 'web_url', title: 'Complete Application', url: m.apply_url }] } } });
   }
   // jobs without a link: the PWA's email preview, with the same subject and body
   await fbText(env, psid, [fbHead('Application message'), '', `Subject: Application: ${m.title} – ${docs.name || 'Applicant'}`, '',
     c.greeting || 'Dear Hiring Manager,', '', (c.paragraphs || []).join('\n\n'), '', c.closing || 'Sincerely,', c.name || docs.name || '', '', `Attachments: ${cvName}, ${coverName}`].join('\n'));
-  return fbButtons(env, psid, 'When you have sent your application, tap the button below.', [pbtn('I Have Applied', 'APPLIED:' + m.id)]);
+  return fbText(env, psid, 'Good luck! 👊');
 }
 
 async function fbApplied(env, psid, jobId) {
