@@ -2515,6 +2515,7 @@ async function fbFindOpps(env, ctx, psid, st) {
   return fbShowMatches(env, psid, d);
 }
 
+const fbHead = t => `━━  ${fbBold(String(t).toUpperCase())}  ━━`;   // section heading
 const fbCleanLoc = x => String(x || '').replace(/\s*County\b/i, '').trim();
 const fbTitle = m => (m.unlocked ? (m.title || 'Opportunity') : ((m.insight && m.insight.role_label) || genericTitle(m.title)));   // locked jobs never show the real title
 const fbBold = t => String(t).replace(/[A-Za-z0-9]/g, c => { const n = c.charCodeAt(0);
@@ -2532,7 +2533,7 @@ async function fbShowMatches(env, psid, d) {
   if (!list.length) return fbText(env, psid, "Thank you for checking in 😊 I haven't found a new opportunity that matches your profile today, but please don't lose hope. New opportunities are posted every day, and I'm hunting them for you. I'll notify you as soon as I find one. Your opportunity is on its way!\n\nChania AI");
   await fbStateSet(env, 'car:' + psid, { at: Date.now() });
   const cardImage = env.FB_CARD_IMAGE || `${env.WORKER_URL || ''}/icon-512.png`;   // served from ./public; FB_CARD_IMAGE can point elsewhere
-  await fbText(env, psid, 'Great 😊, I have found these opportunities for you today. Best of luck to you!');
+  await fbText(env, psid, 'Great 😊, I have found these opportunities for you today. Best of luck to you!\n\n\u2800');   // the invisible line gives the bubble more room above the cards
   return fbSend(env, psid, { attachment: { type: 'template', payload: { template_type: 'generic', image_aspect_ratio: 'square', elements: list.map(m => ({
     image_url: cardImage,   // icon-512.png is square, so the cards use the square ratio
     title: fbTitle(m).slice(0, 80),
@@ -2578,23 +2579,134 @@ async function fbJobDetails(env, ctx, psid, jobId) {
   } catch (e) { console.error('messenger job-match failed', String((e && e.message) || e)); }
   const ins = m.insight || null, sal = fbSalary(ins);
   const blocks = [];
-  blocks.push([m.open_entry ? 'Job type: Open, entry level' : `Match score: ${Math.round((m.score || 0) * 100)}%`, `${sal ? (sal.est ? 'Est. salary: ' : 'Salary: ') + sal.text : 'Salary: not listed'}`].join('\n'));
-  blocks.push([fbBold(fbTitle(m)), [m.unlocked ? m.company : '*****', fbCleanLoc(m.location)].filter(Boolean).join('  •  '), fbAgo(m.posted_at)].filter(Boolean).join('\n'));
+  blocks.push([fbBold(fbTitle(m)), [m.unlocked ? m.company : '*****', fbCleanLoc(m.location)].filter(Boolean).join('  •  ')].filter(Boolean).join('\n'));
+  blocks.push([m.open_entry ? 'Job type: Open, entry level' : `Match score: ${Math.round((m.score || 0) * 100)}%`, `${sal ? (sal.est ? 'Est. salary: ' : 'Salary: ') + sal.text : 'Salary: not listed'}`, fbAgo(m.posted_at)].filter(Boolean).join('\n'));
   if (ins && Array.isArray(ins.sections) && ins.sections.length) {
-    for (const sec of ins.sections) blocks.push(fbBold(sec.title || 'About the job') + '\n' + (sec.items ? sec.items.map(i => '•  ' + i).join('\n') : (sec.paragraphs || []).join('\n\n')));
-  } else blocks.push(fbBold('About the job') + '\n' + (clean(m.description || '') || 'No description provided.').slice(0, 1500));
-  if (pts.length) blocks.push(fbBold('Why this job matches you') + '\n' + pts.map(x => '•  ' + x).join('\n'));
+    for (const sec of ins.sections) blocks.push(fbHead(sec.title || 'About the job') + '\n\n' + (sec.items ? sec.items.map(i => '▸  ' + i).join('\n') : (sec.paragraphs || []).join('\n\n')));
+  } else blocks.push(fbHead('About the job') + '\n\n' + (clean(m.description || '') || 'No description provided.').slice(0, 1500));
+  if (pts.length) blocks.push(fbHead('Why this job matches you') + '\n\n' + pts.map(x => '▸  ' + x).join('\n'));
+  await fbSend(env, psid, { attachment: { type: 'image', payload: { url: env.FB_CARD_IMAGE || `${env.WORKER_URL || ''}/icon-512.png`, is_reusable: true } } });   // the details start with the icon
   for (const c of fbChunks(blocks.join('\n\n'))) await fbText(env, psid, c);
   return fbButtons(env, psid, 'Ready to apply?', [pbtn('Apply Job', 'APPLY:' + m.id)]);
 }
 
+/* ---------- Minimal PDF writer: text only, standard Helvetica fonts, so a CV can be sent as a file ---------- */
+const PDF_W = [278,278,355,556,556,889,667,191,333,333,389,584,278,333,278,278,556,556,556,556,556,556,556,556,556,556,278,278,584,584,584,556,1015,667,667,722,722,667,611,778,722,278,500,667,556,833,722,778,667,778,722,667,611,722,667,944,667,667,611,278,278,278,469,556,333,556,556,500,556,556,278,556,556,222,222,500,222,833,556,556,556,556,333,500,278,556,500,722,500,500,500,334,260,334,584];
+const PDF_WIN = { '•': 0x95, '–': 0x96, '—': 0x97, '‘': 0x91, '’': 0x92, '“': 0x93, '”': 0x94, '…': 0x85, '\u00a0': 0x20 };
+const pdfBytes = str => Array.from(String(str)).map(ch => { const c = ch.codePointAt(0); return PDF_WIN[ch] || (c >= 32 && c < 256 ? c : (c === 9 || c === 10 ? 32 : 63)); });
+
+function fbPdf(blocks) {
+  const PW = 595, PH = 842, M = 52, W = PW - 2 * M;
+  const pages = [[]]; let y = PH - M;
+  const esc = s => pdfBytes(s).map(b => { const c = String.fromCharCode(b); return c === '(' || c === ')' || c === '\\' ? '\\' + c : c; }).join('');
+  const wid = (s, sz, bold) => pdfBytes(s).reduce((w, b) => w + (b >= 32 && b <= 126 ? PDF_W[b - 32] : b === 0x95 ? 350 : 556), 0) * sz / 1000 * (bold ? 1.06 : 1);
+  const wrap = (text, sz, bold, width) => {
+    const lines = []; let cur = '';
+    for (const w of String(text).split(/\s+/).filter(Boolean)) { const t = cur ? cur + ' ' + w : w; if (!cur || wid(t, sz, bold) <= width) cur = t; else { lines.push(cur); cur = w; } }
+    if (cur) lines.push(cur); return lines;
+  };
+  const need = h => { if (y - h < M) { pages.push([]); y = PH - M; } };
+  const put = (txt, x, sz, bold, gray) => pages[pages.length - 1].push(`BT /${bold ? 'F2' : 'F1'} ${sz} Tf ${gray ? '0.35 g' : '0 g'} ${x} ${y.toFixed(1)} Td (${esc(txt)}) Tj ET`);
+  const rule = () => pages[pages.length - 1].push(`0.75 G 0.7 w ${M} ${y.toFixed(1)} m ${PW - M} ${y.toFixed(1)} l S`);
+  for (const b of blocks) {
+    if (b.t === 'gap') { y -= b.h || 8; continue; }
+    const sz = b.sz || 10, lh = sz * 1.5, ind = b.t === 'li' ? 14 : 0;
+    if (b.t === 'h2') { need(40); y -= 6; }
+    const lines = wrap(b.text, sz, !!b.bold, W - ind);
+    lines.forEach((ln, i) => {
+      need(lh + (b.t === 'h2' ? 8 : 0)); y -= lh;
+      if (b.t === 'li' && i === 0) put('•', M + 2, sz, false);
+      put(ln, M + ind, sz, !!b.bold, !!b.gray);
+    });
+    if (b.t === 'h2') { y -= 3; rule(); y -= 3; }
+  }
+  const objs = ['<< /Type /Catalog /Pages 2 0 R >>', `<< /Type /Pages /Kids [${pages.map((_, i) => `${5 + 2 * i} 0 R`).join(' ')}] /Count ${pages.length} >>`,
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>', '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>'];
+  pages.forEach((ops, i) => {
+    const content = ops.join('\n');
+    objs.push(`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${PW} ${PH}] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents ${6 + 2 * i} 0 R >>`);
+    objs.push(`<< /Length ${content.length} >>\nstream\n${content}\nendstream`);
+  });
+  let out = '%PDF-1.4\n'; const offs = [];
+  objs.forEach((o, i) => { offs.push(out.length); out += `${i + 1} 0 obj\n${o}\nendobj\n`; });
+  const xref = out.length;
+  out += `xref\n0 ${objs.length + 1}\n0000000000 65535 f \n` + offs.map(o => String(o).padStart(10, '0') + ' 00000 n \n').join('') + `trailer\n<< /Size ${objs.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF`;
+  const bytes = new Uint8Array(out.length); for (let i = 0; i < out.length; i++) bytes[i] = out.charCodeAt(i) & 255;
+  return bytes;
+}
+
+// The same sections and order as the PWA's CV and cover letter (cvHtml / coverHtml)
+function fbCvBlocks(d) {
+  const B = [{ t: 'p', text: d.name || 'Your Name', sz: 20, bold: 1 }];
+  const sub = [d.headline, d.contact, d.email].filter(Boolean).join('  •  '); if (sub) B.push({ t: 'p', text: sub, sz: 10, gray: 1 });
+  B.push({ t: 'gap', h: 6 });
+  const sec = (title, fn) => { B.push({ t: 'h2', text: title.toUpperCase(), sz: 10.5, bold: 1 }); fn(); B.push({ t: 'gap', h: 4 }); };
+  if (d.summary) sec('Summary', () => B.push({ t: 'p', text: d.summary }));
+  if ((d.skills || []).length) sec('Skills', () => B.push({ t: 'p', text: d.skills.join(', ') }));
+  if ((d.experience || []).length) sec('Key Professional Experience', () => d.experience.forEach(e => {
+    B.push({ t: 'p', text: [[e.role, e.company].filter(Boolean).join(', '), e.period ? `(${e.period})` : ''].filter(Boolean).join(' '), bold: 1 });
+    (e.points || []).forEach(x => B.push({ t: 'li', text: x })); B.push({ t: 'gap', h: 4 });
+  }));
+  const cred = (d.education || []).map(x => [x.qualification, x.institution, x.period].filter(Boolean).join(', ')).concat(d.certifications || []);
+  if (cred.length) sec('Education & Credentials', () => cred.forEach(x => B.push({ t: 'li', text: x })));
+  if (d.projects) sec('Projects', () => B.push({ t: 'p', text: d.projects }));
+  if ((d.achievements || []).length) sec('Achievements', () => d.achievements.forEach(x => B.push({ t: 'li', text: x })));
+  if ((d.languages || []).length) sec('Languages', () => B.push({ t: 'p', text: d.languages.join(', ') }));
+  return B;
+}
+function fbCoverBlocks(d) {
+  const c = d.cover || {};
+  const B = [{ t: 'p', text: d.name || '', sz: 16, bold: 1 }];
+  const sub = [d.contact, d.email].filter(Boolean).join('  •  '); if (sub) B.push({ t: 'p', text: sub, sz: 10, gray: 1 });
+  B.push({ t: 'gap', h: 22 }, { t: 'p', text: c.greeting || 'Dear Hiring Manager,', sz: 11 }, { t: 'gap', h: 6 });
+  (c.paragraphs || []).forEach(p => B.push({ t: 'p', text: p, sz: 11 }, { t: 'gap', h: 8 }));
+  B.push({ t: 'p', text: c.closing || 'Sincerely,', sz: 11 }, { t: 'gap', h: 4 }, { t: 'p', text: c.name || d.name || '', sz: 11, bold: 1 });
+  return B;
+}
+const fbDocName = (m, kind) => ((String(m.title || '').replace(/[\\/:*?"<>|\u0000-\u001f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 60).trim()) || 'Job') + (kind === 'cv' ? ' CV.pdf' : ' Cover Letter.pdf');   // same names as the PWA
+
+async function fbSendFile(env, psid, bytes, filename) {
+  if (!env.MESSENGER_PAGE_TOKEN) return false;
+  const form = new FormData();
+  form.append('recipient', JSON.stringify({ id: psid }));
+  form.append('messaging_type', 'RESPONSE');
+  form.append('message', JSON.stringify({ attachment: { type: 'file', payload: { is_reusable: true } } }));
+  form.append('filedata', new Blob([bytes], { type: 'application/pdf' }), filename);
+  const res = await fetch(graphUrl(env, 'me/messages') + `?access_token=${encodeURIComponent(env.MESSENGER_PAGE_TOKEN)}`, { method: 'POST', body: form });
+  if (!res.ok) console.error('messenger file send failed', res.status, (await res.text()).slice(0, 300));
+  return res.ok;
+}
+
+const fbOwn = (env, path, method, body) => worker.fetch(new Request(`${env.WORKER_URL || 'https://worker.invalid'}${path}`, { method, headers: { 'Content-Type': 'application/json', 'x-chania-open': env.MESSENGER_APP_SECRET || '' }, body: body ? JSON.stringify(body) : undefined }), env, undefined);
+
 async function fbApply(env, ctx, psid, jobId) {
+  await fbAction(env, psid, 'typing_on');
   const d = await fbMatches(env, ctx, psid);
   const m = fbFind(d, jobId);
   if (!m) return fbText(env, psid, 'That opportunity is no longer available. Tap Find Opportunities to see the latest ones 😊');
-  if (!m.unlocked || !m.apply_url) return fbText(env, psid, 'To apply for this opportunity, unlock it in the app first. That also reveals the company and the apply link 😊\n' + (env.APP_URL || ''));
-  await worker.fetch(new Request(`${env.WORKER_URL || 'https://worker.invalid'}/apply`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-chania-open': env.MESSENGER_APP_SECRET || '' }, body: JSON.stringify({ deviceId: fbDev(psid), jobId: String(m.id), status: 'pending' }) }), env, ctx);
-  return fbText(env, psid, `Here is your apply link 👇\n${m.apply_url}\n\nBest of luck to you!\n\nChania AI 😊`);
+  await fbText(env, psid, `Great 😊, I am preparing your CV and cover letter for ${m.title}. This takes a few seconds.`);
+  let docs = null;
+  try { const r = await fbOwn(env, '/generate-docs', 'POST', { deviceId: fbDev(psid), jobId: String(m.id) }); if (r.ok) docs = (await r.json()).docs; } catch (e) { console.error('messenger generate-docs failed', String((e && e.message) || e)); }
+  if (!docs) return fbText(env, psid, 'I could not prepare your documents right now. Please tap Apply Job again in a moment 🙏');
+  await fbOwn(env, '/apply', 'POST', { deviceId: fbDev(psid), jobId: String(m.id), status: 'pending' }).catch(() => {});
+  const cvName = fbDocName(m, 'cv'), coverName = fbDocName(m, 'cover'), c = docs.cover || {};
+  await fbSendFile(env, psid, fbPdf(fbCvBlocks(docs)), cvName);
+  await fbSendFile(env, psid, fbPdf(fbCoverBlocks(docs)), coverName);
+  if (m.apply_url) {
+    // jobs with an apply link: the PWA shows this "ready to complete" preview and sends the person to the employer's portal
+    return fbSend(env, psid, { attachment: { type: 'template', payload: { template_type: 'button',
+      text: `${fbBold('You are now ready to complete the application.')}\n\nWhen you tap the button below you will be redirected to the employer's portal and complete the application.\n\nWe wish you success. Good luck! 👊`,
+      buttons: [{ type: 'web_url', title: 'Complete Application', url: m.apply_url }, pbtn('I Have Applied', 'APPLIED:' + m.id)] } } });
+  }
+  // jobs without a link: the PWA's email preview, with the same subject and body
+  await fbText(env, psid, [fbHead('Application message'), '', `Subject: Application: ${m.title} – ${docs.name || 'Applicant'}`, '',
+    c.greeting || 'Dear Hiring Manager,', '', (c.paragraphs || []).join('\n\n'), '', c.closing || 'Sincerely,', c.name || docs.name || '', '', `Attachments: ${cvName}, ${coverName}`].join('\n'));
+  return fbButtons(env, psid, 'When you have sent your application, tap the button below.', [pbtn('I Have Applied', 'APPLIED:' + m.id)]);
+}
+
+async function fbApplied(env, psid, jobId) {
+  await fbOwn(env, '/apply', 'POST', { deviceId: fbDev(psid), jobId: String(jobId), status: 'completed' }).catch(() => {});
+  return fbText(env, psid, 'Great 😊, I have marked this application as completed. Best of luck to you!\n\nChania AI');
 }
 
 async function fbMyProfile(env, ctx, psid, st) {
@@ -2617,6 +2729,7 @@ async function fbHandleEvent(env, ctx, ev) {
   if (payload === 'SUBMIT_PROFILE') return fbSubmit(env, ctx, psid, st);
   if (payload && payload.startsWith('JOB:')) return fbJobDetails(env, ctx, psid, payload.slice(4));
   if (payload && payload.startsWith('APPLY:')) return fbApply(env, ctx, psid, payload.slice(6));
+  if (payload && payload.startsWith('APPLIED:')) return fbApplied(env, psid, payload.slice(8));
   if (st && st.flow === 'onboarding' && text) return fbAnswer(env, ctx, psid, text, st);
   if (st && st.flow === 'review' && text) return /submit|confirm|done|yes/i.test(text) ? fbSubmit(env, ctx, psid, st) : fbButtons(env, psid, 'Tap Submit Profile when you are happy with your details 😊', [pbtn('Submit Profile', 'SUBMIT_PROFILE')]);
   if (payload === 'GET_STARTED' || ev.message || ev.postback) return fbWelcome(env, psid);
@@ -2717,8 +2830,8 @@ const worker = {
         if (!prow) return json(env, { error: 'profile not found' }, 404);
         const job = await env.DB.prepare('SELECT id, title, company, location, description FROM jobs WHERE id = ?').bind(jobId).first();
         if (!job) return json(env, { error: 'job not found' }, 404);
-        if (!(await isJobUnlocked(env, prow.id, jobId))) return json(env, { error: 'locked' }, 402);   // the tailored CV and cover letter are for unlocked jobs only
-        await markFreeUsed(env, prow.id, jobId);   // generating the documents uses up the free job
+        if (!isOpenCall(req, env) && !(await isJobUnlocked(env, prow.id, jobId))) return json(env, { error: 'locked' }, 402);   // the tailored CV and cover letter are for unlocked jobs only
+        if (!isOpenCall(req, env)) await markFreeUsed(env, prow.id, jobId);   // generating the documents uses up the free job
         const hash = await sha(String(prow.data || ''));
         const cached = await env.DB.prepare('SELECT data, profile_hash, created_at FROM documents WHERE profile_id = ? AND job_id = ?').bind(prow.id, jobId).first();
         if (cached && cached.profile_hash === hash && Date.parse(cached.created_at) > Date.now() - DAY_MS) {
