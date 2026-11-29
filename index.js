@@ -2581,14 +2581,34 @@ async function fbJobDetails(env, ctx, psid, jobId) {
     if (r.ok) pts = ((await r.json()).match || {}).points || [];
   } catch (e) { console.error('messenger job-match failed', String((e && e.message) || e)); }
   const ins = m.insight || null, sal = fbSalary(ins);
+  const where = [m.unlocked ? m.company : '*****', fbCleanLoc(m.location)].filter(Boolean).join(' • ');
+  const scoreLine = m.open_entry ? 'Job type: Open, entry level' : `Match score: ${Math.round((m.score || 0) * 100)}%`;
+  const salLine = sal ? (sal.est ? 'Est. salary: ' : 'Salary: ') + sal.text : 'Salary: not listed';
+  const agoLine = fbAgo(m.posted_at);
+  // the card allows 80 characters under the title: ", Kenya" is dropped there (every job is in Kenya), then a long company/location or salary line is shortened with "…"
+  const clen = t => Array.from(t).length;
+  const cut = (t, n) => clen(t) > n ? Array.from(t).slice(0, Math.max(0, n - 1)).join('').trimEnd() + '…' : t;
+  let whereLine = where.replace(/,\s*Kenya\s*$/i, '');
+  const fixed = clen(scoreLine) + 1 + (agoLine ? clen(agoLine) + 1 : 0);   // score and posted lines are kept whole
+  whereLine = cut(whereLine, Math.max(12, 80 - fixed - Math.min(clen(salLine), 26) - 2));
+  const salCut = cut(salLine, 80 - fixed - clen(whereLine) - 2);
+  const facts = [whereLine, scoreLine, salCut, agoLine].filter(Boolean).join('\n');
+  // one card: banner on top, then title, company, match, salary and posted under it; "About the job" follows as its own bubble
+  // (FB_BANNER_IMAGE should be a 1.91:1 image; without it the square app icon is used)
+  const head = env.FB_BANNER_IMAGE || env.FB_CARD_IMAGE || (env.WORKER_URL ? `${env.WORKER_URL}/icon-512.png` : '');
+  const headSent = head ? await fbSend(env, psid, { attachment: { type: 'template', payload: { template_type: 'generic', image_aspect_ratio: env.FB_BANNER_IMAGE ? 'horizontal' : 'square', elements: [{
+    image_url: head,
+    title: fbTitle(m).slice(0, 80),
+    subtitle: facts,
+  }] } } }).catch(() => false) : false;
   const blocks = [];
-  blocks.push([fbBold(fbTitle(m)), [m.unlocked ? m.company : '*****', fbCleanLoc(m.location)].filter(Boolean).join('  •  ')].filter(Boolean).join('\n'));
-  blocks.push([m.open_entry ? 'Job type: Open, entry level' : `Match score: ${Math.round((m.score || 0) * 100)}%`, `${sal ? (sal.est ? 'Est. salary: ' : 'Salary: ') + sal.text : 'Salary: not listed'}`, fbAgo(m.posted_at)].filter(Boolean).join('\n'));
+  if (!headSent) {   // the card didn't go out, so the same details open the text instead
+    blocks.push([fbBold(fbTitle(m)), where].filter(Boolean).join('\n'));
+    blocks.push([m.open_entry ? 'Job type: Open, entry level' : `Match score: ${Math.round((m.score || 0) * 100)}%`, `${sal ? (sal.est ? 'Est. salary: ' : 'Salary: ') + sal.text : 'Salary: not listed'}`, fbAgo(m.posted_at)].filter(Boolean).join('\n'));
+  }
   if (ins && Array.isArray(ins.sections) && ins.sections.length) {
     for (const sec of ins.sections) blocks.push(fbBox(sec.title || 'About the job') + '\n\n' + (sec.items ? sec.items.map(i => fbTick(sec.title) + i).join('\n') : (sec.paragraphs || []).join('\n\n')));
   } else blocks.push(fbBox('About the job') + '\n\n' + (clean(m.description || '') || 'No description provided.').slice(0, 1500));
-  // a small wide banner (set FB_BANNER_IMAGE to a 1.91:1 image); with none set, no image is sent
-  if (env.FB_BANNER_IMAGE) await fbSend(env, psid, { attachment: { type: 'template', payload: { template_type: 'generic', image_aspect_ratio: 'horizontal', elements: [{ title: 'Chania AI', image_url: env.FB_BANNER_IMAGE }] } } }).catch(() => {});
   for (const c of fbChunks(blocks.join('\n\n'))) await fbText(env, psid, c);
   if (pts.length) await fbText(env, psid, fbBox('Why this job matches you') + '\n\n' + pts.map(x => '✅  ' + x).join('\n'));   // its own bubble
   return fbButtons(env, psid, 'Ready to apply?', [pbtn('Apply Job', 'APPLY:' + m.id)]);
