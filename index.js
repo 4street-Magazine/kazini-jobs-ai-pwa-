@@ -2599,56 +2599,95 @@ const PDF_W = [278,278,355,556,556,889,667,191,333,333,389,584,278,333,278,278,5
 const PDF_WIN = { '•': 0x95, '–': 0x96, '—': 0x97, '‘': 0x91, '’': 0x92, '“': 0x93, '”': 0x94, '…': 0x85, '\u00a0': 0x20 };
 const pdfBytes = str => Array.from(String(str)).map(ch => { const c = ch.codePointAt(0); return PDF_WIN[ch] || (c >= 32 && c < 256 ? c : (c === 9 || c === 10 ? 32 : 63)); });
 
-/* One PDF engine, three layouts that mirror the PWA templates: 0 Editorial (serif, centred), 1 Sidebar (tinted left column), 2 Modern (colour header band) */
-function pdfDoc(T) {
-  const PW = 595, PH = 842, M = 46, SB = 176;
-  const serif = T === 0, F = serif ? ['F3', 'F4'] : ['F1', 'F2'];
-  const ACC = [[0.1, 0.1, 0.1], [0.1, 0.3, 0.42], [0.93, 0.36, 0.04]][T], INK = [0.12, 0.12, 0.14], GRAY = [0.4, 0.42, 0.46];
-  const pages = [];
+/* PDF layouts: the same three designs as the PWA (Editorial, Sidebar, Modern) with the same random colour palette, drawn in px on a 794x1123 page and scaled to A4 */
+const fbHexRgb = h => { const n = parseInt(h.slice(1), 16); return [(n >> 16) & 255, (n >> 8) & 255, n & 255].map(v => (v / 255).toFixed(3)).join(' '); };
+function fbHslHex(h, s, l) {
+  s /= 100; l /= 100;
+  const k = n => (n + h / 30) % 12, a = s * Math.min(l, 1 - l), f = n => l - a * Math.max(-1, Math.min(k(n) - 3, Math.min(9 - k(n), 1)));
+  return '#' + [f(0), f(8), f(4)].map(x => Math.round(x * 255).toString(16).padStart(2, '0')).join('');
+}
+function fbPalette() {   // like the PWA's makePalette, with more variety: random saturation and depth, a second accent colour, and an occasional neutral
+  let h; do { h = Math.floor(Math.random() * 360); } while (h > 45 && h < 90);
+  let h2 = (h + (Math.random() < 0.5 ? 150 : 210)) % 360; if (h2 > 45 && h2 < 90) h2 = (h2 + 50) % 360;
+  const neutral = Math.random() < 0.12, sat = neutral ? 14 : 58 + Math.floor(Math.random() * 22), lit = 30 + Math.floor(Math.random() * 8);
+  if (neutral) h = 215;
+  return { accent: fbHslHex(h, sat, lit), deep: fbHslHex(h, neutral ? 22 : sat - 12, 15 + Math.floor(Math.random() * 7)), soft: fbHslHex(h, neutral ? 18 : 55, 90), softText: fbHslHex(h, neutral ? 20 : 70, 24),
+    paper: fbHslHex(h, neutral ? 12 : 45, 97), line: fbHslHex(h, 30, 82), edge: fbHslHex(h, 25, 88), pale: fbHslHex(h, 40, 86), alt: fbHslHex(h2, neutral ? 55 : 68, 46), altSoft: fbHslHex(h2, 60, 92) };
+}
+function pdfPx(bg) {
+  const PW = 794, PH = 1123, K = 595 / 794, FN = { s: 'F1', sb: 'F2', t: 'F3', tb: 'F4', ti: 'F5', si: 'F6' }, FACT = { s: 1, sb: 1.06, t: 0.93, tb: 0.97, ti: 0.93, si: 1 };
+  const pages = [], g = { PW, PH, onNew: null };
   const esc = s => pdfBytes(s).map(b => { const c = String.fromCharCode(b); return c === '(' || c === ')' || c === '\\' ? '\\' + c : c; }).join('');
-  const wid = (s, sz, bold) => pdfBytes(s).reduce((w, b) => w + (b >= 32 && b <= 126 ? PDF_W[b - 32] : b === 0x95 ? 350 : 556), 0) * sz / 1000 * (bold ? 1.06 : 1) * (serif ? 0.93 : 1);
-  const wrap = (text, sz, bold, width) => {
+  const wid = (s, sz, fk, ls) => pdfBytes(s).reduce((w, b) => w + (b >= 32 && b <= 126 ? PDF_W[b - 32] : b === 0x95 ? 350 : 556), 0) * sz / 1000 * FACT[fk] + (ls || 0) * String(s).length;
+  const col = c => fbHexRgb(c), f2 = n => n.toFixed(2);
+  g.wid = wid;
+  g.ensure = n => {
+    while (pages.length <= n) { pages.push([]); const i = pages.length - 1; if (bg && bg !== '#ffffff') pages[i].push(`${col(bg)} rg -4 -4 ${PW + 8} ${PH + 8} re f`); if (g.onNew) g.onNew(i); }
+    return pages[n];
+  };
+  g.rect = (pg, x, y, w, h, fillHex, r, strokeHex, sw, at) => {
+    const o = g.ensure(pg), yb = PH - y - h, yt = yb + h; r = Math.min(r || 0, w / 2, h / 2);
+    const P = (a, b) => `${f2(a)} ${f2(b)}`, k = r * 0.5523; let p;
+    if (!r) p = `${P(x, yb)} ${P(w, h)} re`;
+    else p = `${P(x + r, yb)} m ${P(x + w - r, yb)} l ${P(x + w - r + k, yb)} ${P(x + w, yb + r - k)} ${P(x + w, yb + r)} c ${P(x + w, yt - r)} l ${P(x + w, yt - r + k)} ${P(x + w - r + k, yt)} ${P(x + w - r, yt)} c ${P(x + r, yt)} l ${P(x + r - k, yt)} ${P(x, yt - r + k)} ${P(x, yt - r)} c ${P(x, yb + r)} l ${P(x, yb + r - k)} ${P(x + r - k, yb)} ${P(x + r, yb)} c h`;
+    const st = [fillHex ? `${col(fillHex)} rg` : '', strokeHex ? `${col(strokeHex)} RG ${sw || 1} w` : ''].filter(Boolean).join(' ');
+    const op = `q ${st} ${p} ${fillHex && strokeHex ? 'B' : fillHex ? 'f' : 'S'} Q`;
+    if (at === undefined) o.push(op); else o.splice(at, 0, op);   // 'at' puts a card background behind text that is already drawn
+  };
+  g.base = bg && bg !== '#ffffff' ? 1 : 0;
+  g.mark = pg => g.ensure(pg).length;
+  g.need = (c, h) => { if (c.y + h > c.bottom) { c.pg++; g.ensure(c.pg); c.y = c.top0; } };
+  g.txt = (pg, x, top, lh, str, sz, fk, color, ls) => {
+    const o = g.ensure(pg), base = top + (lh - sz * 1.117) / 2 + sz * 0.905;
+    o.push(`BT /${FN[fk]} ${sz} Tf ${col(color)} rg ${ls || 0} Tc ${f2(x)} ${f2(PH - base)} Td (${esc(str)}) Tj ET`);
+  };
+  g.wrap = (s, sz, fk, width, ls) => {
     const lines = []; let cur = '';
-    for (const w of String(text).split(/\s+/).filter(Boolean)) { const t = cur ? cur + ' ' + w : w; if (!cur || wid(t, sz, bold) <= width) cur = t; else { lines.push(cur); cur = w; } }
+    for (let w of String(s).split(/\s+/).filter(Boolean)) {
+      while (w && wid(w, sz, fk, ls) > width) { let k = w.length; while (k > 1 && wid(w.slice(0, k), sz, fk, ls) > width) k--; if (cur) { lines.push(cur); cur = ''; } lines.push(w.slice(0, k)); w = w.slice(k); }
+      if (!w) continue;
+      const t = cur ? cur + ' ' + w : w; if (!cur || wid(t, sz, fk, ls) <= width) cur = t; else { lines.push(cur); cur = w; }
+    }
     if (cur) lines.push(cur); return lines;
   };
-  const fill = c => `${c[0]} ${c[1]} ${c[2]} rg`, strokeC = c => `${c[0]} ${c[1]} ${c[2]} RG`;
-  const op = x => pages[pages.length - 1].push(x);
-  const newPage = () => { pages.push([]); if (T === 1) op(`0.93 0.95 0.97 rg 0 0 ${SB} ${PH} re f`); };
-  newPage();
-  const main = T === 1 ? { x: SB + 26, w: PW - SB - 26 - M, y: PH - M } : { x: M, w: PW - 2 * M, y: PH - M };
-  const side = { x: 20, w: SB - 40, y: PH - M };
-  const text = (col, s, o = {}) => {
-    const sz = o.sz || 10, lh = sz * 1.45, ind = o.ind || 0, font = F[o.bold ? 1 : 0];
-    wrap(s, sz, !!o.bold, col.w - ind).forEach((ln, i) => {
-      if (col === main && col.y - lh < M) { newPage(); col.y = PH - M; }
-      if (col.y - lh < 20) return;
-      col.y -= lh;
-      if (o.bullet && i === 0) op(`BT /${F[0]} ${sz} Tf ${fill(ACC)} ${col.x} ${col.y.toFixed(1)} Td (${esc('•')}) Tj ET`);
-      const x = o.center ? col.x + (col.w - wid(ln, sz, !!o.bold)) / 2 : col.x + ind;
-      op(`BT /${font} ${sz} Tf ${fill(o.color || INK)} ${x.toFixed(1)} ${col.y.toFixed(1)} Td (${esc(ln)}) Tj ET`);
+  g.col = (x, w, y) => ({ x, w, y, pg: 0, top0: 54, bottom: PH - 54 });
+  const brk = (c, lh) => { if (c.y + lh > c.bottom) { c.pg++; g.ensure(c.pg); c.y = c.top0; } };
+  g.para = (c, s, o = {}) => {
+    const sz = o.sz || 13, fk = o.fk || 's', lh = sz * (o.lh || 1.55), ls = o.ls || 0;
+    for (const ln of g.wrap(s, sz, fk, c.w, ls)) {
+      brk(c, lh);
+      g.txt(c.pg, o.align === 'right' ? c.x + c.w - wid(ln, sz, fk, ls) : o.align === 'center' ? c.x + (c.w - wid(ln, sz, fk, ls)) / 2 : c.x, c.y, lh, ln, sz, fk, o.color || '#1c1917', ls);
+      c.y += lh;
+    }
+    c.y += o.mb || 0;
+  };
+  g.bullets = (c, arr, o = {}) => {
+    const sz = o.sz || 13, lh = sz * 1.55; c.y += o.mt || 0;
+    arr.forEach(t => g.wrap(t, sz, 's', c.w - 18).forEach((ln, i) => {
+      brk(c, lh);
+      if (i === 0) g.rect(c.pg, c.x + 4.5, c.y + lh / 2 - 2.2, 4.4, 4.4, o.color || '#1c1917', 2.2);
+      g.txt(c.pg, c.x + 18, c.y, lh, ln, sz, 's', o.color || '#1c1917'); c.y += lh;
+    }));
+    c.y += o.mb || 0;
+  };
+  g.pills = (c, items, o) => {
+    const sz = 13, lh = sz * 1.55, b = o.border ? 3 : 0, h = lh + 2 * o.pady + b; let cx = c.x, cy = c.y;
+    items.forEach(t => {
+      const w = wid(t, sz, 's') + 2 * o.padx + b;
+      if (cx > c.x && cx + w > c.x + c.w) { cx = c.x; cy += h + 6; }
+      if (cy + h > c.bottom) { c.pg++; g.ensure(c.pg); cy = c.top0; cx = c.x; }
+      g.rect(c.pg, cx, cy, w, h, o.bg || null, h / 2, o.border || null, 1.5);
+      g.txt(c.pg, cx + o.padx + b / 2, cy + o.pady + b / 2, lh, t, sz, 's', o.fg); cx += w + 5;
     });
+    c.y = cy + h + 6 + (o.mb || 0);
   };
-  const gap = (col, h) => { col.y -= h; };
-  const rule = (col, c, w = 0.8) => op(`${strokeC(c)} ${w} w ${col.x} ${col.y.toFixed(1)} m ${col.x + col.w} ${col.y.toFixed(1)} l S`);
-  const heading = (col, title) => {
-    if (col === main && col.y < M + 50) { newPage(); col.y = PH - M; }
-    gap(col, 8);
-    text(col, title.toUpperCase(), { sz: col === side ? 9 : 10.5, bold: 1, color: T === 0 ? INK : ACC });
-    gap(col, 2); rule(col, T === 0 ? INK : T === 1 ? ACC : [0.85, 0.85, 0.88], T === 0 ? 0.8 : 0.9); gap(col, 3);
-  };
-  const band = (name, sub) => {   // Modern: colour band across the top of page 1
-    op(`${fill(ACC)} 0 ${PH - 96} ${PW} 96 re f`);
-    op(`BT /${F[1]} 24 Tf 1 g ${M} ${PH - 48} Td (${esc(name)}) Tj ET`);
-    if (sub) op(`BT /${F[0]} 10 Tf 1 g ${M} ${PH - 70} Td (${esc(sub)}) Tj ET`);
-    main.y = PH - 96 - 14;
-  };
-  const finish = () => {
-    const objs = ['<< /Type /Catalog /Pages 2 0 R >>', `<< /Type /Pages /Kids [${pages.map((_, i) => `${7 + 2 * i} 0 R`).join(' ')}] /Count ${pages.length} >>`,
-      ...['Helvetica', 'Helvetica-Bold', 'Times-Roman', 'Times-Bold'].map(f => `<< /Type /Font /Subtype /Type1 /BaseFont /${f} /Encoding /WinAnsiEncoding >>`)];
+  g.finish = () => {
+    const fonts = ['Helvetica', 'Helvetica-Bold', 'Times-Roman', 'Times-Bold', 'Times-Italic', 'Helvetica-Oblique'];
+    const objs = ['<< /Type /Catalog /Pages 2 0 R >>', `<< /Type /Pages /Kids [${pages.map((_, i) => `${9 + 2 * i} 0 R`).join(' ')}] /Count ${pages.length} >>`,
+      ...fonts.map(n => `<< /Type /Font /Subtype /Type1 /BaseFont /${n} /Encoding /WinAnsiEncoding >>`)];
     pages.forEach((ops, i) => {
-      const content = ops.join('\n');
-      objs.push(`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${PW} ${PH}] /Resources << /Font << /F1 3 0 R /F2 4 0 R /F3 5 0 R /F4 6 0 R >> >> /Contents ${8 + 2 * i} 0 R >>`);
+      const content = `q ${K.toFixed(5)} 0 0 ${K.toFixed(5)} 0 0 cm\n${ops.join('\n')}\nQ`;
+      objs.push(`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 3 0 R /F2 4 0 R /F3 5 0 R /F4 6 0 R /F5 7 0 R /F6 8 0 R >> >> /Contents ${10 + 2 * i} 0 R >>`);
       objs.push(`<< /Length ${content.length} >>\nstream\n${content}\nendstream`);
     });
     let out = '%PDF-1.4\n'; const offs = [];
@@ -2658,73 +2697,276 @@ function pdfDoc(T) {
     const bytes = new Uint8Array(out.length); for (let i = 0; i < out.length; i++) bytes[i] = out.charCodeAt(i) & 255;
     return bytes;
   };
-  return { main, side, text, gap, rule, heading, band, finish, ACC, GRAY, INK, PW, PH, M };
+  return g;
 }
-const fbTpl = d => (Number.isInteger(d.template) && d.template >= 0 ? d.template : 0) % 3;   // the template saved with the docs, so the PDF matches the PWA
 
-// The same sections and order as the PWA's CV, drawn in the template the docs were generated with
-function fbCvPdf(d) {
-  const T = fbTpl(d), P = pdfDoc(T), { main, side, text, gap, rule, heading, GRAY } = P;
-  const name = d.name || 'Your Name';
-  const cred = (d.education || []).map(x => [x.qualification, x.institution, x.period].filter(Boolean).join(', ')).concat(d.certifications || []);
-  const sections = col => {
-    if (d.summary) { heading(col, 'Summary'); text(col, d.summary); }
-    if ((d.experience || []).length) {
-      heading(col, 'Key Professional Experience');
-      d.experience.forEach(e => {
-        text(col, [[e.role, e.company].filter(Boolean).join(', '), e.period ? `(${e.period})` : ''].filter(Boolean).join(' '), { bold: 1 });
-        (e.points || []).forEach(x => text(col, x, { bullet: 1, ind: 12, sz: 9.5 })); gap(col, 5);
-      });
-    }
-    if (d.projects) { heading(col, 'Projects'); text(col, d.projects); }
-    if ((d.achievements || []).length) { heading(col, 'Achievements'); d.achievements.forEach(x => text(col, x, { bullet: 1, ind: 12, sz: 9.5 })); }
+// the docs from the generator, shaped like the PWA's parseCv output
+function fbDocData(d) {
+  return {
+    name: d.name || 'Your Name', headline: d.headline || '', phone: d.contact || '', email: d.email || '', summary: d.summary || '', skills: d.skills || [],
+    exp: (d.experience || []).map(e => ({ role: e.role || '', company: e.company || '', period: e.period || '', points: e.points || [] })),
+    cred: (d.education || []).map(x => [x.qualification, x.institution, x.period].filter(Boolean).join(', ')).concat(d.certifications || []),
+    projects: d.projects || '', ach: d.achievements || [], langs: (d.languages || []).join(', ')
   };
-  if (T === 1) {   // Sidebar: contact, skills, education, languages on the left; name, summary, experience on the right
-    text(main, name, { sz: 22, bold: 1, color: P.ACC });
-    if (d.headline) text(main, d.headline, { sz: 11, color: GRAY });
-    gap(main, 4); sections(main);
-    if (d.contact || d.email) { heading(side, 'Contact'); if (d.contact) text(side, d.contact, { sz: 9 }); if (d.email) text(side, d.email, { sz: 9 }); }
-    if ((d.skills || []).length) { heading(side, 'Skills'); d.skills.forEach(x => text(side, x, { sz: 9, bullet: 1, ind: 10 })); }
-    if (cred.length) { heading(side, 'Education'); cred.forEach(x => { text(side, x, { sz: 9 }); gap(side, 3); }); }
-    if ((d.languages || []).length) { heading(side, 'Languages'); text(side, d.languages.join(', '), { sz: 9 }); }
-  } else {
-    const sub = [d.headline, d.contact, d.email].filter(Boolean).join('  •  ');
-    if (T === 0) { text(main, name, { sz: 24, bold: 1, center: 1 }); if (sub) text(main, sub, { sz: 10, color: GRAY, center: 1 }); gap(main, 4); rule(main, P.INK, 1.2); }
-    else P.band(name, sub);
-    if (d.summary) { heading(main, 'Summary'); text(main, d.summary); }
-    if ((d.skills || []).length) { heading(main, 'Skills'); text(main, d.skills.join(', ')); }
-    if ((d.experience || []).length) {
-      heading(main, 'Key Professional Experience');
-      d.experience.forEach(e => {
-        text(main, [[e.role, e.company].filter(Boolean).join(', '), e.period ? `(${e.period})` : ''].filter(Boolean).join(' '), { bold: 1 });
-        (e.points || []).forEach(x => text(main, x, { bullet: 1, ind: 12, sz: 9.5 })); gap(main, 5);
-      });
-    }
-    if (cred.length) { heading(main, 'Education & Credentials'); cred.forEach(x => text(main, x, { bullet: 1, ind: 12, sz: 9.5 })); }
-    if (d.projects) { heading(main, 'Projects'); text(main, d.projects); }
-    if ((d.achievements || []).length) { heading(main, 'Achievements'); d.achievements.forEach(x => text(main, x, { bullet: 1, ind: 12, sz: 9.5 })); }
-    if ((d.languages || []).length) { heading(main, 'Languages'); text(main, d.languages.join(', ')); }
+}
+function fbExpBlock(g, c, D, base, onItem) {
+  D.exp.forEach(e => {
+    const top = { pg: c.pg, y: c.y };
+    g.para(c, e.role, { sz: 15, fk: 'sb', color: base });
+    const sub = [e.company, e.period].filter(Boolean).join(' \u2022 '); if (sub) g.para(c, sub, { color: '#57534e' });
+    if (e.points.length) g.bullets(c, e.points, { mt: 4, color: base });
+    c.y += 16; if (onItem) onItem(top);
+  });
+}
+function fbExtras(g, c, D, hd, base) {
+  if (D.projects) { hd(c, 'PROJECTS'); g.para(c, D.projects, { color: base, mb: 16 }); }
+  if (D.ach.length) { hd(c, 'ACHIEVEMENTS'); g.bullets(c, D.ach, { color: base, mb: 16 }); }
+}
+const FB_HD = (g, color, mb) => (c, t) => g.para(c, t, { sz: 11.5, fk: 'sb', color, ls: 1.5, mb });
+
+function fbCvEditorial(D, P) {   // layout 1: Editorial
+  const g = pdfPx(P.paper), X = 54, W = 686, INK = '#1c1917', GR = '#57534e', hd = FB_HD(g, P.accent, 10);
+  g.ensure(0);
+  const nm = D.name.split(/\s+/), first = nm.shift(), nameLines = [first].concat(nm.length ? [nm.join(' ')] : []), nlh = 44 * 1.02, lh = 13 * 1.55;
+  const leftH = nameLines.length * nlh, pillH = lh + 8, rightH = (D.headline ? pillH : 0) + 8 + (D.phone ? lh : 0) + (D.email ? lh : 0), H = Math.max(leftH, rightH), y0 = 56;
+  nameLines.forEach((ln, i) => g.txt(0, X, y0 + (H - leftH) + i * nlh, nlh, ln, 44, 'tb', INK, -1));
+  let ry = y0 + (H - rightH);
+  if (D.headline) { const pw = g.wid(D.headline, 13, 'sb') + 32; g.rect(0, X + W - pw, ry, pw, pillH, P.accent, pillH / 2); g.txt(0, X + W - pw + 16, ry + 4, lh, D.headline, 13, 'sb', '#ffffff'); ry += pillH; }
+  ry += 8;
+  [D.phone, D.email].filter(Boolean).forEach(t => { g.txt(0, X + W - g.wid(t, 13, 's'), ry, lh, t, 13, 's', GR); ry += lh; });
+  g.rect(0, X, y0 + H + 16, W, 3, INK);
+  const c0 = g.col(X, W, y0 + H + 16 + 3 + 20);
+  if (D.summary) g.para(c0, D.summary, { sz: 17, fk: 'ti', lh: 1.45, color: INK, mb: 20 });
+  const lw = (W - 30) * 2 / 3, L = g.col(X, lw, c0.y), R = g.col(X + lw + 30, W - 30 - lw, c0.y);
+  if (D.exp.length) {
+    hd(L, 'EXPERIENCE');
+    const E = Object.assign({}, L, { x: L.x + 30, w: L.w - 30 }), s0 = { pg: E.pg, y: E.y }, dots = [];
+    fbExpBlock(g, E, D, INK, top => dots.push({ pg: top.pg, y: top.y + 10 }));
+    const y1 = E.y - 16;
+    if (E.pg === s0.pg) g.rect(s0.pg, L.x + 6, s0.y, 2, y1 - s0.y, P.line);
+    else { g.rect(s0.pg, L.x + 6, s0.y, 2, E.bottom - s0.y, P.line); g.rect(E.pg, L.x + 6, E.top0, 2, y1 - E.top0, P.line); }
+    dots.forEach(d => g.rect(d.pg, L.x + 1, d.y - 5, 10, 10, P.accent, 5));
+    L.y = E.y; L.pg = E.pg;
   }
-  return P.finish();
+  fbExtras(g, L, D, hd, INK);
+  if (D.skills.length) { hd(R, 'SKILLS'); g.pills(R, D.skills, { bg: P.soft, fg: P.softText, padx: 12, pady: 3, mb: 8 }); }
+  if (D.cred.length) {
+    hd(R, 'EDUCATION');
+    const items = D.cred.map(x => g.wrap(x, 13, 's', R.w - 26)), hh = items.reduce((a, l) => a + l.length * lh + 4, 0) + 16 - 4;
+    if (R.y + hh > R.bottom) { R.pg++; g.ensure(R.pg); R.y = R.top0; }
+    g.rect(R.pg, R.x, R.y, R.w, hh, '#ffffff', 12, P.edge, 1);
+    let yy = R.y + 8; items.forEach(l => { l.forEach(t => { g.txt(R.pg, R.x + 13, yy, lh, t, 13, 's', INK); yy += lh; }); yy += 4; });
+    R.y += hh + 16;
+  }
+  if (D.langs) { hd(R, 'LANGUAGES'); g.para(R, D.langs, { color: INK }); }
+  return g.finish();
 }
 
-// The cover letter in the same template as the CV
-function fbCoverPdf(d) {
-  const T = fbTpl(d), P = pdfDoc(T), { main, side, text, gap, rule, heading, GRAY } = P, c = d.cover || {};
-  const name = d.name || '';
-  if (T === 1) {
-    heading(side, 'Contact'); text(side, name, { sz: 10, bold: 1 }); if (d.contact) text(side, d.contact, { sz: 9 }); if (d.email) text(side, d.email, { sz: 9 });
-    main.y -= 10;
-  } else if (T === 0) {
-    text(main, name, { sz: 20, bold: 1, center: 1 });
-    const sub = [d.contact, d.email].filter(Boolean).join('  •  '); if (sub) text(main, sub, { sz: 10, color: GRAY, center: 1 });
-    gap(main, 4); rule(main, P.INK, 1.2); gap(main, 14);
-  } else { P.band(name, [d.contact, d.email].filter(Boolean).join('  •  ')); gap(main, 14); }
-  text(main, c.greeting || 'Dear Hiring Manager,', { sz: 11 }); gap(main, 6);
-  (c.paragraphs || []).forEach(p => { text(main, p, { sz: 11 }); gap(main, 8); });
-  text(main, c.closing || 'Sincerely,', { sz: 11 }); gap(main, 4);
-  text(main, c.name || name, { sz: 11, bold: 1, color: T === 0 ? P.INK : P.ACC });
-  return P.finish();
+function fbCvSidebar(D, P) {   // layout 2: Sidebar
+  const g = pdfPx('#ffffff'), BASE = '#1f2937', hdW = FB_HD(g, '#ffffff', 6), hdM = FB_HD(g, P.deep, 6);
+  g.onNew = i => g.rect(i, 0, -4, 250, 1131, P.deep); g.ensure(0);
+  const S = g.col(26, 198, 56); S.bottom = 1e9;
+  g.para(S, D.name, { sz: 28, fk: 'sb', lh: 1.15, color: '#ffffff' });
+  S.y += 8; g.para(S, D.headline || ' ', { color: P.pale, mb: 26 });
+  if (D.phone || D.email) { hdW(S, 'CONTACT'); [D.phone, D.email].filter(Boolean).forEach(t => g.para(S, t, { color: '#ffffff' })); S.y += 24; }
+  if (D.skills.length) { hdW(S, 'SKILLS'); D.skills.forEach(t => g.para(S, t, { color: '#ffffff' })); S.y += 24; }
+  if (D.langs) { hdW(S, 'LANGUAGES'); g.para(S, D.langs, { color: '#ffffff' }); }
+  const M = g.col(290, 464, 56); M.top0 = 56;
+  if (D.summary) { hdM(M, 'SUMMARY'); g.para(M, D.summary, { color: BASE, mb: 20 }); }
+  if (D.exp.length) { hdM(M, 'EXPERIENCE'); fbExpBlock(g, M, D, BASE); }
+  if (D.cred.length) { hdM(M, 'EDUCATION'); D.cred.forEach(t => g.para(M, t, { color: BASE })); M.y += 16; }
+  fbExtras(g, M, D, hdM, BASE);
+  return g.finish();
+}
+
+function fbCvModern(D, P) {   // layout 3: Modern
+  const g = pdfPx('#ffffff'), BASE = '#1f2937', hd = FB_HD(g, P.accent, 6);
+  g.ensure(0);
+  const contact = [D.headline, D.phone, D.email].filter(Boolean).join(' \u2022 '), bandH = 80 + 44 + 6 + 13 * 1.55;
+  g.rect(0, -4, -4, 802, bandH + 4, P.accent);
+  g.txt(0, 54, 40, 44, D.name, 40, 'sb', '#ffffff'); g.txt(0, 54, 40 + 44 + 6, 13 * 1.55, contact, 13, 's', '#ffffff');
+  const lw = (686 - 34) * 3 / 5, L = g.col(54, lw, bandH + 30), R = g.col(54 + lw + 34, 686 - 34 - lw, bandH + 30);
+  if (D.exp.length) { hd(L, 'EXPERIENCE'); fbExpBlock(g, L, D, BASE); }
+  if (D.cred.length) { hd(L, 'EDUCATION'); D.cred.forEach(t => g.para(L, t, { color: BASE })); L.y += 16; }
+  fbExtras(g, L, D, hd, BASE);
+  if (D.summary) { hd(R, 'SUMMARY'); g.para(R, D.summary, { color: BASE, mb: 18 }); }
+  if (D.skills.length) { hd(R, 'SKILLS'); g.pills(R, D.skills, { border: P.accent, fg: BASE, padx: 12, pady: 2, mb: 12 }); }
+  if (D.langs) { hd(R, 'LANGUAGES'); g.para(R, D.langs, { color: BASE }); }
+  return g.finish();
+}
+
+const fbTplOf = d => (Number.isInteger(d.template) && d.template >= 0 ? d.template : 0) % 3;
+const FB_LAYOUTS = 8;
+
+function fbCvClassic(D, P) {   // layout 4: Classic (centred serif, double rule, centred headings)
+  const g = pdfPx('#ffffff'), X = 64, W = 666, INK = '#1c1917', GR = '#57534e'; g.ensure(0);
+  const c = g.col(X, W, 60); c.top0 = 60;
+  g.para(c, D.name, { sz: 38, fk: 'tb', lh: 1.15, color: P.deep, align: 'center' });
+  if (D.headline) g.para(c, D.headline, { sz: 16, fk: 'ti', color: P.accent, align: 'center', mb: 2 });
+  const contact = [D.phone, D.email].filter(Boolean).join('  \u2022  '); if (contact) g.para(c, contact, { color: GR, align: 'center' });
+  c.y += 10; g.rect(0, X, c.y, W, 2, P.accent); g.rect(0, X, c.y + 5, W, 1, P.accent); c.y += 14;
+  const sec = t => {
+    g.need(c, 44); c.y += 8; const tw = g.wid(t, 12, 'sb', 2), lh = 12 * 1.55, x = X + (W - tw) / 2;
+    g.txt(c.pg, x, c.y, lh, t, 12, 'sb', P.accent, 2);
+    g.rect(c.pg, X, c.y + lh / 2, x - X - 14, 1, P.line); g.rect(c.pg, x + tw + 14, c.y + lh / 2, X + W - x - tw - 14, 1, P.line); c.y += lh + 8;
+  };
+  if (D.summary) { sec('PROFILE'); g.para(c, D.summary, { color: INK, mb: 8 }); }
+  if (D.exp.length) {
+    sec('EXPERIENCE');
+    D.exp.forEach(e => {
+      g.need(c, 60); const lh = 14 * 1.55;
+      if (e.period) g.txt(c.pg, X + W - g.wid(e.period, 13, 'ti'), c.y, lh, e.period, 13, 'ti', GR);
+      g.para(c, e.role, { sz: 14, fk: 'sb', color: INK });
+      if (e.company) g.para(c, e.company, { fk: 'ti', color: GR });
+      if (e.points.length) g.bullets(c, e.points, { mt: 3, color: INK });
+      c.y += 12;
+    });
+  }
+  if (D.cred.length) { sec('EDUCATION'); D.cred.forEach(t => g.para(c, t, { color: INK, align: 'center' })); c.y += 8; }
+  if (D.skills.length) { sec('SKILLS'); g.para(c, D.skills.join('  \u2022  '), { color: INK, align: 'center', mb: 8 }); }
+  if (D.projects) { sec('PROJECTS'); g.para(c, D.projects, { color: INK, mb: 8 }); }
+  if (D.ach.length) { sec('ACHIEVEMENTS'); g.bullets(c, D.ach, { color: INK, mb: 8 }); }
+  if (D.langs) { sec('LANGUAGES'); g.para(c, D.langs, { color: INK, align: 'center' }); }
+  return g.finish();
+}
+
+function fbCvPanel(D, P) {   // layout 5: Panel (accent edge bar, tinted right panel)
+  const g = pdfPx('#ffffff'), BASE = '#1f2937', hdM = FB_HD(g, P.accent, 6), hdS = FB_HD(g, P.deep, 6);
+  g.onNew = i => { g.rect(i, 534, -4, 260, 1131, P.soft); g.rect(i, 0, -4, 16, 1131, P.accent); }; g.ensure(0);
+  const M = g.col(54, 456, 56); M.top0 = 56;
+  g.para(M, D.name, { sz: 36, fk: 'sb', lh: 1.1, color: P.deep });
+  if (D.headline) g.para(M, D.headline, { sz: 15, color: P.accent });
+  M.y += 10; g.rect(0, 54, M.y, 44, 3, P.accent); M.y += 22;
+  if (D.summary) { hdM(M, 'PROFILE'); g.para(M, D.summary, { color: BASE, mb: 20 }); }
+  if (D.exp.length) { hdM(M, 'EXPERIENCE'); fbExpBlock(g, M, D, BASE); }
+  fbExtras(g, M, D, hdM, BASE);
+  const S = g.col(558, 212, 56); S.bottom = 1e9;
+  if (D.phone || D.email) { hdS(S, 'CONTACT'); [D.phone, D.email].filter(Boolean).forEach(t => g.para(S, t, { color: BASE })); S.y += 22; }
+  if (D.skills.length) { hdS(S, 'SKILLS'); g.bullets(S, D.skills, { color: P.accent, mb: 22 }); }
+  if (D.cred.length) { hdS(S, 'EDUCATION'); D.cred.forEach(t => g.para(S, t, { color: BASE, mb: 4 })); S.y += 18; }
+  if (D.langs) { hdS(S, 'LANGUAGES'); g.para(S, D.langs, { color: BASE }); }
+  return g.finish();
+}
+
+function fbCvDuo(D, P) {   // layout 6: Duo (dark header, second-colour stripe and monogram)
+  const g = pdfPx('#ffffff'), BASE = '#1f2937'; g.ensure(0);
+  const idx = g.mark(0), h = g.col(54, 560, 48);
+  g.para(h, D.name, { sz: 38, fk: 'sb', lh: 1.1, color: '#ffffff' });
+  if (D.headline) g.para(h, D.headline, { sz: 15, color: P.pale });
+  const contact = [D.phone, D.email].filter(Boolean).join('  \u2022  '); if (contact) g.para(h, contact, { color: P.pale });
+  const hh = h.y + 26;
+  g.rect(0, -4, -4, 802, hh + 4, P.deep, 0, null, 0, idx); g.rect(0, -4, hh, 802, 8, P.alt, 0, null, 0, idx + 1);
+  const ini = D.name.split(/\s+/).filter(Boolean).slice(0, 2).map(w => w[0].toUpperCase()).join(''), cy = hh / 2 - 4;
+  g.rect(0, 794 - 54 - 76, cy - 38, 76, 76, P.alt, 38);
+  g.txt(0, 794 - 54 - 38 - g.wid(ini, 30, 'sb') / 2, cy - 23, 46, ini, 30, 'sb', '#ffffff');
+  const c = g.col(54, 686, hh + 8 + 30);
+  const sec = (cc, t) => { g.need(cc, 44); const lh = 12.5 * 1.55, tw = g.wid(t, 12.5, 'sb', 1.5); g.rect(cc.pg, 54, cc.y + (lh - 10) / 2, 10, 10, P.alt, 2); g.txt(cc.pg, 72, cc.y, lh, t, 12.5, 'sb', P.accent, 1.5); g.rect(cc.pg, 72 + tw + 12, cc.y + lh / 2, 740 - 72 - tw - 12, 1, P.line); cc.y += lh + 8; };
+  if (D.summary) { sec(c, 'PROFILE'); g.para(c, D.summary, { color: BASE, mb: 18 }); }
+  if (D.exp.length) { sec(c, 'EXPERIENCE'); fbExpBlock(g, c, D, BASE); }
+  if (D.skills.length) { sec(c, 'SKILLS'); g.pills(c, D.skills, { bg: P.accent, fg: '#ffffff', padx: 12, pady: 2, mb: 12 }); }
+  if (D.cred.length) { sec(c, 'EDUCATION'); D.cred.forEach(t => g.para(c, t, { color: BASE })); c.y += 16; }
+  fbExtras(g, c, D, sec, BASE);
+  if (D.langs) { sec(c, 'LANGUAGES'); g.para(c, D.langs, { color: BASE }); }
+  return g.finish();
+}
+
+function fbCvCards(D, P) {   // layout 7: Cards (every section in its own rounded card)
+  const g = pdfPx(P.paper), INK = '#1c1917', X = 54, W = 686, hd = FB_HD(g, P.accent, 8); g.ensure(0);
+  const L = g.col(X, 430, 54), R = g.col(X + 440, 246, 58);
+  g.para(L, D.name, { sz: 36, fk: 'sb', lh: 1.1, color: P.deep }); if (D.headline) g.para(L, D.headline, { sz: 15, color: P.accent });
+  [D.phone, D.email].filter(Boolean).forEach(t => g.para(R, t, { color: '#57534e', align: 'right' }));
+  const M = g.col(X, W, Math.max(L.y, R.y) + 20);
+  const cardFull = (title, fn) => {
+    g.need(M, 80); const pg0 = M.pg, y0 = M.y, idx = g.mark(pg0), c = Object.assign({}, M, { x: X + 22, w: W - 44, y: y0 + 20 });
+    hd(c, title); fn(c); c.y += 16;
+    if (c.pg === pg0) g.rect(pg0, X, y0, W, c.y - y0, '#ffffff', 14, P.edge, 1, idx);
+    else { g.rect(pg0, X, y0, W, c.bottom - y0, '#ffffff', 14, P.edge, 1, idx); g.rect(c.pg, X, c.top0 - 8, W, c.y - c.top0 + 8, '#ffffff', 14, P.edge, 1, g.base); }
+    M.pg = c.pg; M.y = c.y + 14;
+  };
+  if (D.summary) cardFull('PROFILE', c => g.para(c, D.summary, { color: INK }));
+  if (D.exp.length) cardFull('EXPERIENCE', c => fbExpBlock(g, c, D, INK));
+  if (D.skills.length || D.cred.length || D.langs) {
+    g.need(M, 120); const pg0 = M.pg, y0 = M.y, idx = g.mark(pg0), w = (W - 16) / 2;
+    const A = Object.assign({}, M, { x: X + 20, w: w - 40, y: y0 + 20, bottom: 1e9 }), B = Object.assign({}, M, { x: X + w + 16 + 20, w: w - 40, y: y0 + 20, bottom: 1e9 });
+    if (D.skills.length) { hd(A, 'SKILLS'); g.pills(A, D.skills, { bg: P.soft, fg: P.softText, padx: 12, pady: 3 }); }
+    if (D.cred.length) { hd(B, 'EDUCATION'); D.cred.forEach(t => g.para(B, t, { color: INK })); B.y += 8; }
+    if (D.langs) { hd(B, 'LANGUAGES'); g.para(B, D.langs, { color: INK }); }
+    const h = Math.max(A.y, B.y) + 6 - y0;
+    g.rect(pg0, X, y0, w, h, '#ffffff', 14, P.edge, 1, idx); g.rect(pg0, X + w + 16, y0, w, h, '#ffffff', 14, P.edge, 1, idx);
+    M.y = y0 + h + 14;
+  }
+  if (D.projects) cardFull('PROJECTS', c => g.para(c, D.projects, { color: INK }));
+  if (D.ach.length) cardFull('ACHIEVEMENTS', c => g.bullets(c, D.ach, { color: INK }));
+  return g.finish();
+}
+
+function fbCvNumbered(D, P) {   // layout 8: Numbered (minimal, numbered sections, dates in their own column)
+  const g = pdfPx('#ffffff'), INK = '#1c1917', GR = '#57534e', X = 64, W = 666; g.ensure(0);
+  const c = g.col(X, W, 64); c.top0 = 64;
+  g.para(c, D.name, { sz: 40, fk: 'sb', lh: 1.1, color: INK });
+  if (D.headline) g.para(c, D.headline, { sz: 16, color: P.accent });
+  const contact = [D.phone, D.email].filter(Boolean).join('  \u2022  '); if (contact) g.para(c, contact, { color: GR });
+  c.y += 14; g.rect(0, X, c.y, 60, 3, P.accent); c.y += 26;
+  let n = 0;
+  const sec = t => { g.need(c, 52); n++; const lh = 11.5 * 1.55, tw = g.wid(t, 11.5, 'sb', 2); g.txt(c.pg, X, c.y, lh, String(n).padStart(2, '0'), 11.5, 'sb', P.alt, 1.5); g.txt(c.pg, X + 30, c.y, lh, t, 11.5, 'sb', INK, 2); g.rect(c.pg, X + 30 + tw + 12, c.y + lh / 2, W - 30 - tw - 12, 1, P.line); c.y += lh + 10; };
+  if (D.summary) { sec('PROFILE'); g.para(c, D.summary, { color: INK, mb: 18 }); }
+  if (D.exp.length) {
+    sec('EXPERIENCE');
+    D.exp.forEach(e => {
+      g.need(c, 60); const pg0 = c.pg, y0 = c.y, Rc = Object.assign({}, c, { x: X + 150, w: W - 150 });
+      g.para(Rc, e.role, { sz: 14.5, fk: 'sb', color: INK }); if (e.company) g.para(Rc, e.company, { color: GR });
+      if (e.points.length) g.bullets(Rc, e.points, { mt: 3, color: INK });
+      if (e.period) g.txt(pg0, X, y0, 13 * 1.55, e.period, 12.5, 's', GR);
+      c.pg = Rc.pg; c.y = Rc.y + 14;
+    });
+  }
+  if (D.cred.length) { sec('EDUCATION'); D.cred.forEach(t => g.para(c, t, { color: INK })); c.y += 16; }
+  if (D.skills.length) { sec('SKILLS'); g.para(c, D.skills.join('  /  '), { color: INK, mb: 16 }); }
+  fbExtras(g, c, D, (cc, t) => sec(t), INK);
+  if (D.langs) { sec('LANGUAGES'); g.para(c, D.langs, { color: INK }); }
+  return g.finish();
+}
+
+const FB_CV_FNS = [fbCvEditorial, fbCvSidebar, fbCvModern, fbCvClassic, fbCvPanel, fbCvDuo, fbCvCards, fbCvNumbered];
+const fbCvPdf = (d, P, lay) => FB_CV_FNS[Number.isInteger(lay) ? lay % FB_LAYOUTS : fbTplOf(d)](fbDocData(d), P || fbPalette());
+
+// the cover letter in the matching family and palette (0-2 are the PWA's coverLayout; 3-7 follow the new CV layouts)
+function fbCoverPdf(d, P, lay) {
+  P = P || fbPalette(); lay = Number.isInteger(lay) ? lay % FB_LAYOUTS : fbTplOf(d);
+  const c = d.cover || {}, D = fbDocData(d), INK = '#1c1917', GR = '#57534e', serif = lay === 0 || lay === 3;
+  const g = pdfPx(lay === 0 || lay === 6 ? P.paper : '#ffffff');
+  if (lay === 4) g.onNew = i => g.rect(i, 0, -4, 16, 1131, P.accent);
+  g.ensure(0);
+  const contact = [D.phone, D.email].filter(Boolean).join(' \u2022 '), line = 15 * 1.75, body = g.col(72, 650, 72); body.top0 = 72;
+  const cardIdx = g.mark(0);
+  if (lay === 2) {
+    g.rect(0, -4, -4, 802, 4 + 22 + 28 + 22, P.accent); g.txt(0, 72, 22, 28, D.name, 16, 'sb', '#ffffff');
+    if (contact) g.txt(0, 72 + g.wid(D.name, 16, 'sb'), 22, 28, ' \u2022 ' + contact, 16, 's', '#ffffff');
+    body.y = 72 + 56;
+  } else if (lay === 3) {
+    const h = g.col(72, 650, 64); g.para(h, D.name, { sz: 30, fk: 'tb', lh: 1.15, color: P.deep, align: 'center' });
+    if (contact) g.para(h, contact, { color: GR, align: 'center' });
+    h.y += 8; g.rect(0, 72, h.y, 650, 2, P.accent); g.rect(0, 72, h.y + 5, 650, 1, P.accent); body.y = h.y + 40;
+  } else if (lay === 5) {
+    g.rect(0, -4, -4, 802, 4 + 128, P.deep); g.rect(0, -4, 124, 802, 6, P.alt);
+    g.txt(0, 72, 30, 34, D.name, 26, 'sb', '#ffffff'); if (contact) g.txt(0, 72, 68, line, contact, 14, 's', P.pale); body.y = 130 + 50;
+  } else if (lay === 7) {
+    g.txt(0, 72, 72, 28, D.name.toUpperCase(), 20, 'sb', INK, 3); g.rect(0, 72, 72 + 28 + 8, 60, 3, P.accent);
+    if (contact) g.txt(0, 72, 72 + 28 + 8 + 3 + 10, line, contact, 14, 's', GR); body.y = 72 + 28 + 8 + 3 + 10 + line + 30;
+  } else if (lay === 6) {
+    g.txt(0, 72, 80, 34, D.name, 28, 'sb', P.deep); if (contact) g.txt(0, 72, 80 + 34 + 2, line, contact, 14, 's', GR); body.y = 80 + 34 + 2 + line + 24; body.top0 = 72;
+  } else {   // 0, 1 and 4: plain head with a short accent bar
+    const nf = serif ? 'tb' : 'sb', nlh = 30 * 1.15;
+    g.txt(0, 72, 72, nlh, D.name, 30, nf, lay === 4 ? P.deep : INK); g.rect(0, 72, 72 + nlh + 10, 40, 4, P.accent, 2);
+    if (contact) g.txt(0, 72, 72 + nlh + 22, line, contact, 15, 's', GR);
+    body.y = 72 + nlh + 22 + (contact ? line : 0) + 40;
+  }
+  g.para(body, c.greeting || 'Dear Hiring Manager,', { sz: 18, fk: serif ? 'ti' : 'si', lh: 1.15, color: INK, mb: 16 });
+  (c.paragraphs || []).forEach(p => g.para(body, p, { sz: 15, lh: 1.75, color: INK, mb: 16 }));
+  body.y += 8; g.para(body, c.closing || 'Sincerely,', { sz: 15, lh: 1.75, color: INK, mb: 4 });
+  g.para(body, c.name || D.name, { sz: 20, fk: serif ? 'tb' : 'sb', lh: 1.15, color: lay === 4 || lay === 3 ? P.deep : INK });
+  if (lay === 6 && body.pg === 0) g.rect(0, 40, 40, 714, body.y + 20 - 40, '#ffffff', 16, P.edge, 1, cardIdx);
+  return g.finish();
 }
 const fbDocName = (m, kind) => ((String(m.title || '').replace(/[\\/:*?"<>|\u0000-\u001f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 60).trim()) || 'Job') + (kind === 'cv' ? ' CV.pdf' : ' Cover Letter.pdf');   // same names as the PWA
 
@@ -2753,8 +2995,9 @@ async function fbApply(env, ctx, psid, jobId) {
   if (!docs) return fbText(env, psid, 'I could not prepare your documents right now. Please tap Apply Job again in a moment 🙏');
   await fbOwn(env, '/apply', 'POST', { deviceId: fbDev(psid), jobId: String(m.id), status: 'pending' }).catch(() => {});
   const cvName = fbDocName(m, 'cv'), coverName = fbDocName(m, 'cover'), c = docs.cover || {};
-  await fbSendFile(env, psid, fbCvPdf(docs), cvName);
-  await fbSendFile(env, psid, fbCoverPdf(docs), coverName);
+  const pal = fbPalette(), lay = Math.floor((docs.at || Date.now()) / 1000) % FB_LAYOUTS;   // one of 8 layouts and one colour family for the pair; the layout stays the same while the saved docs do
+  await fbSendFile(env, psid, fbCvPdf(docs, pal, lay), cvName);
+  await fbSendFile(env, psid, fbCoverPdf(docs, pal, lay), coverName);
   if (m.apply_url) {
     // jobs with an apply link: the PWA shows this "ready to complete" preview and sends the person to the employer's portal
     return fbSend(env, psid, { attachment: { type: 'template', payload: { template_type: 'button',
