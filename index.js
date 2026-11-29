@@ -124,6 +124,19 @@ function normalisePhone(raw) {
   return '';
 }
 
+/* New users see their matches straight after submitting, even inside the daily hold window (09:07-20:06 EAT). It lasts 24 hours from their first submission. */
+let earlyReady = false;
+async function ensureEarly(env) {
+  if (earlyReady) return;
+  await env.DB.prepare('CREATE TABLE IF NOT EXISTS early_access (profile_id INTEGER PRIMARY KEY, at INTEGER NOT NULL)').run();
+  earlyReady = true;
+}
+async function isEarlyAccess(env, deviceId) {
+  await ensureEarly(env);
+  const r = await env.DB.prepare('SELECT 1 AS ok FROM early_access e JOIN profiles p ON p.id = e.profile_id WHERE p.device_id = ? AND e.at > ?').bind(deviceId, Date.now() - DAY_MS).first();
+  return !!r;
+}
+
 /* ---------- POST /profile ---------- */
 async function saveProfile(env, ctx, body) {
   const { deviceId, status, profile } = body || {};
@@ -132,6 +145,7 @@ async function saveProfile(env, ctx, body) {
   const text = profileToEmbedText(profile);
   const hash = await sha(text);
   const phone = normalisePhone(profile.phone);
+  const prior = status === 'submitted' ? await env.DB.prepare('SELECT status FROM profiles WHERE device_id = ?').bind(deviceId).first() : null;
 
   await env.DB.prepare(`
     INSERT INTO profiles (device_id, full_name, phone, data, status, updated_at)
@@ -141,6 +155,9 @@ async function saveProfile(env, ctx, body) {
   `).bind(deviceId, clean(profile.full_name), phone, JSON.stringify(profile), status === 'submitted' ? 'submitted' : 'draft').run();
 
   const row = await env.DB.prepare('SELECT id, text_hash, embedded FROM profiles WHERE device_id = ?').bind(deviceId).first();
+  if (status === 'submitted' && (!prior || prior.status !== 'submitted')) {   // first submission: they may see their matches right away
+    try { await ensureEarly(env); await env.DB.prepare('INSERT OR IGNORE INTO early_access (profile_id, at) VALUES (?, ?)').bind(row.id, Date.now()).run(); } catch (e) { console.error('early access', String((e && e.message) || e)); }
+  }
 
   // Only embed finished profiles whose content changed
   if (status === 'submitted' && text && (row.text_hash !== hash || !row.embedded)) {
@@ -2265,6 +2282,54 @@ button.pr{background:var(--or);border-color:var(--or);color:#fff}
 })();
 </script></body></html>`;
 
+/* Locked jobs show a generic title, copied from the PWA so Messenger hides exactly the same things */
+const TITLE_FIELDS = [   // the first line that matches wins, so the more specific fields come first
+    [/artificial intelligence|\bai\b|machine learning|\bml\b|\bnlp\b|deep learning|computer vision/, 'Artificial Intelligence'],
+    [/data entry|typist/, 'Administration'],
+    [/data scien|data analy|analytics|business intelligence|\bbi\b|data engineer|\bdata\b/, 'Data'],
+    [/software|developer|programmer|full.?stack|front.?end|back.?end|\bweb\b|mobile app|devops|\bqa\b|tester/, 'Software'],
+    [/\bit\b|network|systems? admin|help ?desk|cyber|cloud|infrastructure/, 'IT'],
+    [/security (guard|officer|supervisor)|\bguard\b|watchman|askari|\bsecurity\b/, 'Security'],
+    [/design|\bux\b|\bui\b|graphic|creative|animator/, 'Design'],
+    [/product/, 'Product'],
+    [/marketing|\bseo\b|content|social media|brand|copywrit|communications|public relations/, 'Marketing'],
+    [/journalist|reporter|presenter|video|camera|editor|photograph|producer|radio|broadcast/, 'Media'],
+    [/cashier|retail|shop (attendant|assistant|keeper)|store (attendant|assistant)|sales (associate|assistant|attendant)|supermarket|merchandis|till operator|shelf/, 'Retail'],
+    [/insurance|underwrit|claims|actuar/, 'Insurance'],
+    [/bank|teller|loan officer|relationship manager|credit (officer|analyst)|microfinance|sacco|mobile money|agent banking/, 'Banking'],
+    [/sales|business development|account executive|\bbd\b/, 'Sales'],
+    [/account|finance|audit|\btax\b|payroll|treasury|bookkeep|credit/, 'Finance'],
+    [/\bhr\b|human resource|recruit|talent|people (partner|operations)/, 'People'],
+    [/customer|client service|call cent|support/, 'Customer Support'],
+    [/driver|rider|boda|chauffeur|truck|matatu|conductor|courier|dispatch/, 'Transport'],
+    [/operations|logistics|supply|procurement|warehouse|fleet|store ?keeper/, 'Operations'],
+    [/factory|machine operator|production (operator|worker|supervisor|assistant)|plant operator|manufactur|packer|packaging|assembly/, 'Manufacturing'],
+    [/project|programme|program manager|scrum|delivery manager/, 'Project Management'],
+    [/teacher|lecturer|tutor|instructor|trainer|education/, 'Education'],
+    [/agronom|farm|agricultur|horticultur|livestock|veterinar|crop|greenhouse|agribusiness/, 'Agriculture'],
+    [/nurse|clinical|medical|doctor|pharma|health|lab tech|clinician/, 'Healthcare'],
+    [/legal|lawyer|advocate|compliance|paralegal|counsel/, 'Legal'],
+    [/electrician|plumber|mason|carpenter|welder|painter|builder|construction|foreman|site (supervisor|manager)|fundi|tiler/, 'Construction'],
+    [/engineer|technician|mechanic|electrical|civil|mechanical|surveyor|architect/, 'Engineering'],
+    [/real estate|property (manager|agent|consultant)|estate agent|leasing/, 'Real Estate'],
+    [/social worker|case ?worker|community (development|mobili[sz]|organi[sz])|child protection|youth worker|programme officer|program officer/, 'Community Development'],
+    [/field (officer|worker|agent|assistant|coordinator)/, 'Field'],
+    [/tailor|seamstress|fashion|hair ?(dresser|stylist)|barber|salon|beautician|make ?up artist/, 'Fashion and Beauty'],
+    [/cleaner|janitor|laundry|gardener|nanny|house ?help|domestic|caretaker/, 'Cleaning'],
+    [/admin|secretary|receptionist|assistant|clerk|\boffice\b/, 'Administration'],
+    [/tour|travel agent|safari|ticketing|reservation/, 'Tourism'],
+    [/chef|hotel|waiter|hospitality|cook|barista|housekeep/, 'Hospitality'],
+    [/research|monitoring and evaluation|\bm&e\b|policy/, 'Research'],
+    [/branch manager|store manager|shop manager|area manager|general manager|operations manager/, 'Management'],
+];
+function genericTitle(title) {
+    const s = String(title || '').toLowerCase();
+    const field = (TITLE_FIELDS.find(f => f[0].test(s)) || [null, ''])[1];
+    if (/\b(intern|internship|attach[eé]|attachment|trainee)\b/.test(s)) return `${field || 'Open'} Internship`;
+    const level = /\b(junior|jr\.?|entry[ -]level|graduate)\b/.test(s) ? 'Entry-level' : /\b(senior|sr\.?|lead|principal|head|director|chief|vp)\b/.test(s) ? 'Senior' : '';
+    return `${level ? level + ' ' : ''}${field ? field + ' ' : ''}Role`.replace(/^Role$/, 'Open Role');
+}
+
 /* ---------- Messenger chatbot ---------- */
 // Secrets (set with `npx wrangler secret put NAME`): MESSENGER_VERIFY_KEY, MESSENGER_PAGE_TOKEN, MESSENGER_APP_SECRET.
 const graphUrl = (env, path) => `https://graph.facebook.com/${env.GRAPH_VERSION || 'v21.0'}/${path}`;
@@ -2421,7 +2486,14 @@ async function fbSubmit(env, ctx, psid, st) {
   if (!st || !st.profile) return fbWelcome(env, psid);
   await saveProfile(env, ctx, { deviceId: fbDev(psid), status: 'submitted', profile: st.profile });
   await fbStateClear(env, psid);
-  return fbButtons(env, psid, 'Confirmed 🎉\n\nYou have successfully created your career profile! Every day from around 8 pm, I will look for opportunities that match your profile. Until then, enjoy a nice time.\n\nChania AI 😊', [pbtn('Find Opportunities', 'FIND_OPPS')]);
+  await fbButtons(env, psid, 'Confirmed 🎉\n\nYou have successfully created your career profile! Every day from around 8 pm, I will look for opportunities that match your profile. Until then, enjoy a nice time.\n\nChania AI 😊', [pbtn('Find Opportunities', 'FIND_OPPS')]);
+  // New users do not wait for 8 pm: matching takes a few seconds after submitting, so check a few times and send what is found.
+  for (const wait of (env.FB_POLL_MS ? String(env.FB_POLL_MS).split(',').map(Number) : [3000, 5000, 7000])) {
+    await new Promise(r => setTimeout(r, wait));
+    const d = await fbMatches(env, ctx, psid);
+    if (await fbCarouselRecent(env, psid)) return;   // they already asked for them: do not send a second catalogue
+    if (d && d.state === 'ready' && (d.matches || []).length) return fbShowMatches(env, psid, d);
+  }
 }
 
 // Asks the Worker's own /matches route, so locks, experience rules and open-entry jobs behave exactly as in the PWA.
@@ -2438,12 +2510,29 @@ async function fbFindOpps(env, ctx, psid, st) {
   const d = await fbMatches(env, ctx, psid);
   if (!d) return fbText(env, psid, "I'm having trouble reaching the opportunities right now. Please try again in a moment 🙏");
   if (d.state === 'working') return fbText(env, psid, "I'm still hunting 😊 Your matches are released every day from around 8 pm. Please check in again then!\n\nChania AI");
+  return fbShowMatches(env, psid, d);
+}
+
+const fbCleanLoc = x => String(x || '').replace(/\s*County\b/i, '').trim();
+const fbTitle = m => (m.unlocked ? (m.title || 'Opportunity') : ((m.insight && m.insight.role_label) || genericTitle(m.title)));   // locked jobs never show the real title
+const fbBold = t => String(t).replace(/[A-Za-z0-9]/g, c => { const n = c.charCodeAt(0);
+  return n >= 65 && n <= 90 ? String.fromCodePoint(0x1D5D4 + n - 65) : n >= 97 && n <= 122 ? String.fromCodePoint(0x1D5EE + n - 97) : String.fromCodePoint(0x1D7EC + n - 48); });   // plain text has no bold, so headings use bold letters
+async function fbAction(env, psid, action) {
+  try { await fetch(graphUrl(env, 'me/messages') + `?access_token=${encodeURIComponent(env.MESSENGER_PAGE_TOKEN || '')}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ recipient: { id: psid }, sender_action: action }) }); } catch (e) { /* cosmetic */ }
+}
+async function fbCarouselRecent(env, psid) {
+  const st = await fbStateGet(env, 'car:' + psid);
+  return !!(st && Date.now() - st.at < 30000);
+}
+
+async function fbShowMatches(env, psid, d) {
   const list = (d.matches || []).slice(0, 10);
   if (!list.length) return fbText(env, psid, "Thank you for checking in 😊 I haven't found a new opportunity that matches your profile today, but please don't lose hope. New opportunities are posted every day, and I'm hunting them for you. I'll notify you as soon as I find one. Your opportunity is on its way!\n\nChania AI");
+  await fbStateSet(env, 'car:' + psid, { at: Date.now() });
   await fbText(env, psid, 'Great 😊, I have found these opportunities for you today. Best of luck to you!');
   return fbSend(env, psid, { attachment: { type: 'template', payload: { template_type: 'generic', elements: list.map(m => ({
-    title: String(m.title || 'Opportunity').slice(0, 80),
-    subtitle: [fbPct(m), m.company, m.location].filter(Boolean).join(' • ').slice(0, 80),
+    title: fbTitle(m).slice(0, 80),
+    subtitle: [fbPct(m), m.unlocked ? m.company : '*****', fbCleanLoc(m.location), m.free ? 'Your free job' : ''].filter(Boolean).join(' • ').slice(0, 80),
     buttons: [pbtn('View Job', 'JOB:' + m.id)],   // one button per card
   })) } } });
 }
@@ -2459,10 +2548,8 @@ function fbSalary(ins) {
 function fbAgo(t) {
   const ms = typeof t === 'number' ? t : Date.parse(t); if (!ms) return '';
   const h = Math.max(0, Math.round((Date.now() - ms) / 3600000));
-  return h < 1 ? 'Just now' : h < 24 ? `${h}hr${h > 1 ? 's' : ''} ago` : `${Math.round(h / 24)}d ago`;
+  return h < 1 ? 'Posted just now' : h < 24 ? `Posted ${h} hour${h > 1 ? 's' : ''} ago` : `Posted ${Math.round(h / 24)} day${Math.round(h / 24) > 1 ? 's' : ''} ago`;
 }
-const FB_SEC_ICONS = [[/compan|employer|organi[sz]ation/i, '🏢'], [/respons|dut/i, '✅'], [/requir|qualif|skill|experience/i, '📋'], [/benefit|perk|offer|salary|pay/i, '🎁'], [/location|contract|type/i, '📍']];
-const fbSecIcon = t => { const m = FB_SEC_ICONS.find(x => x[0].test(t || '')); return m ? m[1] : '📄'; };
 function fbChunks(text, max = 1800) {
   const out = []; let cur = '';
   for (const part of String(text).split('\n\n')) {
@@ -2472,38 +2559,34 @@ function fbChunks(text, max = 1800) {
   return out.flatMap(c => c.length > max ? c.match(new RegExp(`[\\s\\S]{1,${max}}`, 'g')) : [c]);
 }
 
+const fbFind = (d, id) => { if (!d) return null; const a = (d.matches || []).find(x => String(x.id) === String(id)); if (a) return a; const b = (d.applied || []).find(x => String(x.id) === String(id)); return b ? Object.assign({}, b, { unlocked: true }) : null; };   // applied jobs are always open
+
 async function fbJobDetails(env, ctx, psid, jobId) {
+  await fbAction(env, psid, 'typing_on');
   const d = await fbMatches(env, ctx, psid);
-  const m = d && (d.matches || []).concat(d.applied || []).find(x => String(x.id) === String(jobId));
+  const m = fbFind(d, jobId);
   if (!m) return fbText(env, psid, 'That opportunity is no longer available. Tap Find Opportunities to see the latest ones 😊');
-  const ins = m.insight || null, open = !!m.unlocked;
-  // 1. match score + salary, title, company, posted
-  const sal = fbSalary(ins);
-  const title = open ? (m.title || 'Opportunity') : ((ins && ins.role_label) || m.title || 'Opportunity');
-  const where = open ? [m.company, m.location].filter(Boolean).join(' • ') : '';
-  const head = [`🎯 ${m.open_entry ? 'Open • Entry level' : 'AI Match Score: ' + Math.round((m.score || 0) * 100) + '%'}`, `💰 ${sal ? (sal.est ? 'Est. Salary: ' : 'Salary: ') + sal.text : 'Salary not listed'}`, '', title];
-  if (where) head.push(where); else head.push('Company hidden until unlocked');
-  const ago = fbAgo(m.posted_at); if (ago) head.push('🕒 ' + ago);
-  await fbText(env, psid, head.join('\n'));
-  // 2. description sections (the PWA's "Provided by Chania AI" layout)
-  let body = '';
-  if (ins && Array.isArray(ins.sections) && ins.sections.length) {
-    body = ins.sections.map(sec => `${fbSecIcon(sec.title)} ${sec.title || 'About the job'}\n` + (sec.items ? sec.items.map(i => '• ' + i).join('\n') : (sec.paragraphs || []).join('\n'))).join('\n\n');
-  } else body = '📄 About the job\n' + (clean(m.description || '') || 'No description provided.').slice(0, 1500);
-  for (const c of fbChunks(body)) await fbText(env, psid, c);
-  // 3. why this job matches you
+  // everything is gathered first and then sent together, so nothing trickles into the chat while the person is scrolling
+  let pts = [];
   try {
     const r = await worker.fetch(new Request(`${env.WORKER_URL || 'https://worker.invalid'}/job-match`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ deviceId: fbDev(psid), jobId: String(m.id) }) }), env, ctx);
-    const pts = r.ok ? (((await r.json()).match || {}).points || []) : [];
-    if (pts.length) await fbText(env, psid, '✨ Why this job matches you\n' + pts.map(x => '✅ ' + x).join('\n'));
+    if (r.ok) pts = ((await r.json()).match || {}).points || [];
   } catch (e) { console.error('messenger job-match failed', String((e && e.message) || e)); }
-  // 4. Apply
-  return fbButtons(env, psid, 'Ready to apply? 😊', [pbtn('Apply Job', 'APPLY:' + m.id)]);
+  const ins = m.insight || null, sal = fbSalary(ins);
+  const blocks = [];
+  blocks.push([m.open_entry ? 'Job type: Open, entry level' : `Match score: ${Math.round((m.score || 0) * 100)}%`, `${sal ? (sal.est ? 'Est. salary: ' : 'Salary: ') + sal.text : 'Salary: not listed'}`].join('\n'));
+  blocks.push([fbBold(fbTitle(m)), [m.unlocked ? m.company : '*****', fbCleanLoc(m.location)].filter(Boolean).join('  •  '), fbAgo(m.posted_at)].filter(Boolean).join('\n'));
+  if (ins && Array.isArray(ins.sections) && ins.sections.length) {
+    for (const sec of ins.sections) blocks.push(fbBold(sec.title || 'About the job') + '\n' + (sec.items ? sec.items.map(i => '•  ' + i).join('\n') : (sec.paragraphs || []).join('\n\n')));
+  } else blocks.push(fbBold('About the job') + '\n' + (clean(m.description || '') || 'No description provided.').slice(0, 1500));
+  if (pts.length) blocks.push(fbBold('Why this job matches you') + '\n' + pts.map(x => '•  ' + x).join('\n'));
+  for (const c of fbChunks(blocks.join('\n\n'))) await fbText(env, psid, c);
+  return fbButtons(env, psid, 'Ready to apply?', [pbtn('Apply Job', 'APPLY:' + m.id)]);
 }
 
 async function fbApply(env, ctx, psid, jobId) {
   const d = await fbMatches(env, ctx, psid);
-  const m = d && (d.matches || []).concat(d.applied || []).find(x => String(x.id) === String(jobId));
+  const m = fbFind(d, jobId);
   if (!m) return fbText(env, psid, 'That opportunity is no longer available. Tap Find Opportunities to see the latest ones 😊');
   if (!m.unlocked || !m.apply_url) return fbText(env, psid, 'To apply for this opportunity, unlock it in the app first. That also reveals the company and the apply link 😊\n' + (env.APP_URL || ''));
   await worker.fetch(new Request(`${env.WORKER_URL || 'https://worker.invalid'}/apply`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ deviceId: fbDev(psid), jobId: String(m.id), status: 'pending' }) }), env, ctx);
@@ -2675,7 +2758,8 @@ const worker = {
           FROM applications a JOIN profiles p ON p.id = a.profile_id JOIN jobs j ON j.id = a.job_id
           WHERE p.device_id = ? AND a.applied_at > ? ORDER BY a.applied_at DESC LIMIT 50`).bind(deviceId, Date.now() - DAY_MS).all();   // applied jobs stay for 24 hours
         const win = discoverWindow(env, Date.now());
-        if (win.working) return json(env, { matches: [], applied: appliedRows, hidden: 0, state: 'working', release_at: win.releaseAt });   // matches are held back until the release time
+        const early = win.working ? await isEarlyAccess(env, deviceId) : false;   // new users are not held back
+        if (win.working && !early) return json(env, { matches: [], applied: appliedRows, hidden: 0, state: 'working', release_at: win.releaseAt });   // matches are held back until the release time
         const { results } = await env.DB.prepare(`
           SELECT j.id, j.title, j.company, j.location, j.description, j.apply_url, j.posted_at, j.employment_type, j.remote, j.insight, m.score
           FROM matches m JOIN profiles p ON p.id = m.profile_id JOIN jobs j ON j.id = m.job_id
