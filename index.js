@@ -2370,7 +2370,7 @@ async function fbFirstName(env, psid) {
 }
 
 const FB_MENU = [
-  { type: 'postback', title: 'Find Opportunities', payload: 'FIND_OPPS' },
+  { type: 'postback', title: 'My Opportunities', payload: 'FIND_OPPS' },
   { type: 'postback', title: 'My Profile', payload: 'MY_PROFILE' },
 ];
 
@@ -2490,7 +2490,7 @@ async function fbSubmit(env, ctx, psid, st) {
   if (!st || !st.profile) return fbWelcome(env, psid);
   await saveProfile(env, ctx, { deviceId: fbDev(psid), status: 'submitted', profile: st.profile });
   await fbStateClear(env, psid);
-  await fbButtons(env, psid, 'Confirmed 🎉\n\nYou have successfully created your career profile! Every night I will look for opportunities that match your profile. Until then, enjoy a nice time.\n\nChania AI 😊', [pbtn('Find Opportunities', 'FIND_OPPS')]);
+  await fbButtons(env, psid, 'Confirmed 🎉\n\nYou have successfully created your career profile! Every night I will look for opportunities that match your profile. Until then, enjoy a nice time.\n\nChania AI 😊', [pbtn('My Opportunities', 'FIND_OPPS')]);
   // New users do not wait for 4 am: matching takes a few seconds after submitting, so check a few times and send what is found.
   for (const wait of (env.FB_POLL_MS ? String(env.FB_POLL_MS).split(',').map(Number) : [3000, 5000, 7000])) {
     await new Promise(r => setTimeout(r, wait));
@@ -2605,13 +2605,13 @@ async function fbMorning(env) {
     SELECT s.psid, p.full_name, (SELECT COUNT(*) FROM matches m WHERE m.profile_id = p.id AND m.created_at > ?1
       AND NOT EXISTS (SELECT 1 FROM applications a WHERE a.profile_id = p.id AND a.job_id = m.job_id)) AS n
     FROM fb_seen s JOIN profiles p ON p.device_id = 'fb:' || s.psid
-    WHERE s.at > ?2 AND p.status = 'submitted' LIMIT 500`).bind(now - DAY_MS, now - DAY_MS + 15 * 60000).all();   // 15 minutes spare so the window is still open when the message lands
+    WHERE s.at > ?2 AND p.status = 'submitted' LIMIT 500`).bind(now - DAY_MS, now - DAY_MS + 60000).all();   // 1 minute spare so the window is still open when the message lands (someone who tapped at 04:02 yesterday still gets today's)
   let sent = 0;
   for (const r of results || []) {
     const n = Math.min(r.n, 10);   // the carousel shows up to 10
     if (!n) continue;
     const first = String(r.full_name || '').trim().split(/\s+/)[0] || 'there';
-    const ok = await fbButtons(env, r.psid, `Good Morning ${first}, we have found ${n} ${n === 1 ? 'opportunity' : 'opportunities'} matching your career profile today. Take time to review and apply.`, [pbtn('View Opportunities', 'FIND_OPPS')]);
+    const ok = await fbButtons(env, r.psid, `Good Morning ${first}, we have found ${n} ${n === 1 ? 'opportunity' : 'opportunities'} matching your career profile today. Take time to review and apply.`, [pbtn('My Opportunities', 'FIND_OPPS')]);
     if (ok) sent++;
   }
   console.log('fb morning: sent', sent, 'of', (results || []).length);
@@ -2676,7 +2676,7 @@ async function fbJobDetails(env, ctx, psid, jobId) {
   await fbAction(env, psid, 'typing_on');
   const d = await fbMatches(env, ctx, psid);
   const m = fbFind(d, jobId);
-  if (!m) return fbText(env, psid, 'That opportunity is no longer available. Tap Find Opportunities to see the latest ones 😊');
+  if (!m) return fbText(env, psid, 'That opportunity is no longer available. Tap My Opportunities to see the latest ones 😊');
   // everything is gathered first and then sent together, so nothing trickles into the chat while the person is scrolling
   let pts = [];
   try {
@@ -3093,7 +3093,7 @@ async function fbApply(env, ctx, psid, jobId) {
   await fbAction(env, psid, 'typing_on');
   const d = await fbMatches(env, ctx, psid);
   const m = fbFind(d, jobId);
-  if (!m) return fbText(env, psid, 'That opportunity is no longer available. Tap Find Opportunities to see the latest ones 😊');
+  if (!m) return fbText(env, psid, 'That opportunity is no longer available. Tap My Opportunities to see the latest ones 😊');
   await fbText(env, psid, `Great 😊, I am preparing your CV and cover letter for ${m.title}. This takes a few seconds.`);
   let docs = null;
   try { const r = await fbOwn(env, '/generate-docs', 'POST', { deviceId: fbDev(psid), jobId: String(m.id) }); if (r.ok) docs = (await r.json()).docs; } catch (e) { console.error('messenger generate-docs failed', String((e && e.message) || e)); }
@@ -3125,7 +3125,7 @@ async function fbMyProfile(env, ctx, psid, st) {
   const row = await env.DB.prepare('SELECT status, data FROM profiles WHERE device_id = ?').bind(fbDev(psid)).first();
   if (!row || row.status !== 'submitted') return fbStartOnboarding(env, psid, "Let us set up your profile 😊\n\nAwesome 😊");
   let p = {}; try { p = JSON.parse(row.data || '{}'); } catch (e) {}
-  return fbButtons(env, psid, 'Here is your career profile:\n\n' + fbSummary(p), [pbtn('Find Opportunities', 'FIND_OPPS'), pbtn('Edit Profile', 'EDIT_PROFILE')]);
+  return fbButtons(env, psid, 'Here is your career profile:\n\n' + fbSummary(p), [pbtn('My Opportunities', 'FIND_OPPS'), pbtn('Edit Profile', 'EDIT_PROFILE')]);
 }
 
 async function fbHandleEvent(env, ctx, ev) {
