@@ -2695,10 +2695,10 @@ async function fbShowMatches(env, psid, d) {
   if (!list.length) return fbText(env, psid, "Thank you for checking in 😊 I haven't found a new opportunity that matches your profile today, but please don't lose hope. New opportunities are posted every day, and I'm hunting them for you. I'll notify you as soon as I find one. Your opportunity is on its way!\n\nChania AI");
   await fbStateSet(env, 'car:' + psid, { at: Date.now() });
   await markShown(env, fbDev(psid), list.filter(m => !m.open_entry).map(m => m.id)).catch(() => {});   // shown today: the rest carry over to tomorrow
-  const cardImage = env.FB_CARD_IMAGE || `${env.WORKER_URL || ''}/icon-512.png`;   // served from ./public; FB_CARD_IMAGE can point elsewhere
+  const cardImage = env.FB_CARD_IMAGE || `${env.WORKER_URL || ''}/banner.png`;   // served from ./public; FB_CARD_IMAGE can point elsewhere
   await fbText(env, psid, 'Great 😊, I have found these opportunities for you today. Best of luck to you!\n\n\u2800');   // the invisible line gives the bubble more room above the cards
-  return fbSend(env, psid, { attachment: { type: 'template', payload: { template_type: 'generic', image_aspect_ratio: 'square', elements: list.map(m => ({
-    image_url: cardImage,   // icon-512.png is square, so the cards use the square ratio
+  return fbSend(env, psid, { attachment: { type: 'template', payload: { template_type: 'generic', image_aspect_ratio: 'horizontal', elements: list.map(m => ({
+    image_url: cardImage,   // banner.png is wide, so the cards use the horizontal (1.91:1) ratio
     title: fbTitle(m).slice(0, 80),
     subtitle: [fbPct(m), m.unlocked ? m.company : '*****', fbCleanLoc(m.location), m.free ? 'Your free job' : ''].filter(Boolean).join(' • ').slice(0, 80),
     buttons: [pbtn('View Job', 'JOB:' + m.id)],   // one button per card
