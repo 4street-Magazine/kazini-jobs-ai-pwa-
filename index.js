@@ -124,7 +124,7 @@ function normalisePhone(raw) {
   return '';
 }
 
-/* New users see their matches straight after submitting, even inside the daily hold window (09:07-20:06 EAT). It lasts 24 hours from their first submission. */
+/* New users see their matches straight after submitting, even inside the daily hold window (23:00-04:00 EAT). It lasts 24 hours from their first submission. */
 let earlyReady = false;
 async function ensureEarly(env) {
   if (earlyReady) return;
@@ -189,8 +189,10 @@ async function embedAndMatchProfile(env, profileId, text, hash, quiet) {
 }
 
 /* ---------- Automatic Bright Data searches, built from saved profiles ---------- */
-const NOTIFY_CRON = '6 17 * * *';   // 20:06 EAT, when the day's matches are released: must match the third line under [triggers] crons in wrangler.toml
-const SWEEP_CRON = '0 14 * * *';   // must match the second line under [triggers] crons in wrangler.toml (17:00 East Africa Time)
+// Daily timetable (EAT): 23:00 pull new jobs from Bright Data (each job is matched as it arrives), 01:00 full match of every profile,
+// 04:00 matches released: Messenger "Good Morning" message plus push / SMS. Cron runs in UTC and every value must match wrangler.toml.
+const NOTIFY_CRON = '0 1 * * *';   // 04:00 EAT
+const SWEEP_CRON = '0 22 * * *';   // 01:00 EAT
 const ENTRY_KEYWORDS = ['entry level', 'graduate trainee', 'customer service'];
 const MAX_SEARCHES = 10;                       // cost control: at most 10 searches per run (x 25 jobs each)
 const TITLE_MODEL = '@cf/meta/llama-4-scout-17b-16e-instruct';
@@ -381,11 +383,11 @@ async function retryUnembedded(env) {
   await embedAndMatchJobs(env, results);
 }
 
-/* ---------- Daily release window (East Africa Time): from 09:07 to 20:06 Discover shows the shimmering "working" skeleton, and the matches appear at 20:06 ----------
+/* ---------- Daily release window (East Africa Time): from 23:00 to 04:00 Discover shows the shimmering "working" skeleton while jobs are pulled and matched, and the matches appear at 04:00 ----------
    Change the times with DISCOVER_WORK_FROM and DISCOVER_RELEASE_AT ("HH:MM", EAT), or set DISCOVER_WORK_FROM = "off" to show matches all day. */
 function discoverWindow(env, now) {
   const hm = s => { const m = /^(\d{1,2}):(\d{2})$/.exec(String(s)); return m ? parseInt(m[1], 10) * 60 + parseInt(m[2], 10) : null; };
-  const from = hm(env.DISCOVER_WORK_FROM || '09:07'), to = hm(env.DISCOVER_RELEASE_AT || '20:06');
+  const from = hm(env.DISCOVER_WORK_FROM || '23:00'), to = hm(env.DISCOVER_RELEASE_AT || '04:00');
   if (from === null || to === null) return { working: false, releaseAt: null };
   const eat = new Date(now + 3 * 3600000);   // UTC+3
   const mins = eat.getUTCHours() * 60 + eat.getUTCMinutes();
@@ -1470,7 +1472,7 @@ async function ensurePayTables(env) {
     env.DB.prepare('CREATE INDEX IF NOT EXISTS payments_profile_job ON payments(profile_id, job_id)'),
     env.DB.prepare('CREATE TABLE IF NOT EXISTS unlocks (profile_id INTEGER NOT NULL, job_id TEXT NOT NULL, kind TEXT NOT NULL, used INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, PRIMARY KEY (profile_id, job_id))'),
   ]);
-  for (const col of ['aff_id INTEGER', 'split_on INTEGER DEFAULT 0']) {   // affiliate who referred the payer, and whether the Paystack split was attached
+  for (const col of ['aff_id INTEGER', 'split_on INTEGER DEFAULT 0', 'fb_told INTEGER']) {   // affiliate who referred the payer, and whether the Paystack split was attached
     try { await env.DB.prepare('SELECT ' + col.split(' ')[0] + ' FROM payments LIMIT 1').first(); }
     catch (e) { await env.DB.prepare('ALTER TABLE payments ADD COLUMN ' + col).run(); }   // first use only
   }
@@ -1615,7 +1617,7 @@ async function handlePayStatus(req, env) {
   return json(env, { status: await settlePayment(env, ref) });
 }
 
-async function handlePayWebhook(req, env) {
+async function handlePayWebhook(req, env, ctx) {
   if (!env.PAYSTACK_SECRET_KEY) return new Response('not configured', { status: 500 });
   const raw = await req.text();
   const expected = await hmacSha512Hex(env.PAYSTACK_SECRET_KEY, raw);
@@ -1628,7 +1630,7 @@ async function handlePayWebhook(req, env) {
   }
   if (ref && (ev.event === 'charge.success' || ev.event === 'charge.failed')) {
     await ensurePayTables(env);
-    try { await settlePayment(env, String(ref)); } catch (e) { console.log('pay webhook error', String((e && e.message) || e)); }
+    try { const out = await settlePayment(env, String(ref)); if (String(ref).startsWith('day_')) await fbDayPaid(env, ctx, String(ref), out); } catch (e) { console.log('pay webhook error', String((e && e.message) || e)); }
   }
   return new Response('ok', { status: 200 });
 }
@@ -2488,8 +2490,8 @@ async function fbSubmit(env, ctx, psid, st) {
   if (!st || !st.profile) return fbWelcome(env, psid);
   await saveProfile(env, ctx, { deviceId: fbDev(psid), status: 'submitted', profile: st.profile });
   await fbStateClear(env, psid);
-  await fbButtons(env, psid, 'Confirmed 🎉\n\nYou have successfully created your career profile! Every day from around 8 pm, I will look for opportunities that match your profile. Until then, enjoy a nice time.\n\nChania AI 😊', [pbtn('Find Opportunities', 'FIND_OPPS')]);
-  // New users do not wait for 8 pm: matching takes a few seconds after submitting, so check a few times and send what is found.
+  await fbButtons(env, psid, 'Confirmed 🎉\n\nYou have successfully created your career profile! Every night I will look for opportunities that match your profile. Until then, enjoy a nice time.\n\nChania AI 😊', [pbtn('Find Opportunities', 'FIND_OPPS')]);
+  // New users do not wait for 4 am: matching takes a few seconds after submitting, so check a few times and send what is found.
   for (const wait of (env.FB_POLL_MS ? String(env.FB_POLL_MS).split(',').map(Number) : [3000, 5000, 7000])) {
     await new Promise(r => setTimeout(r, wait));
     const d = await fbMatches(env, ctx, psid);
@@ -2511,8 +2513,108 @@ async function fbFindOpps(env, ctx, psid, st) {
   if (!row || row.status !== 'submitted') return fbStartOnboarding(env, psid, "Great 😊, let's create you a career profile to find opportunities that match your skills.\n\nAwesome 😊");
   const d = await fbMatches(env, ctx, psid);
   if (!d) return fbText(env, psid, "I'm having trouble reaching the opportunities right now. Please try again in a moment 🙏");
-  if (d.state === 'working') return fbText(env, psid, "I'm still hunting 😊 Your matches are released every day from around 8 pm. Please check in again then!\n\nChania AI");
+  if (d.state === 'working') return fbText(env, psid, "I'm still hunting 😊 Your new matches are released every morning at 4 am. Please check in again then!\n\nChania AI");
+  if ((d.matches || []).length && !(await fbHasDayPass(env, psid))) return fbAskContribution(env, psid);   // nothing is charged when there are no matches
   return fbShowMatches(env, psid, d);
+}
+
+/* ---------- Messenger daily contribution: one M-PESA payment (DAILY_CONTRIBUTION_KES, default 39) opens all of today's matches,
+   with a tailored CV and cover letter for each, for 24 hours. Without PAYSTACK_SECRET_KEY nothing is charged. ---------- */
+const dailyKes = env => Math.max(1, parseInt(env.DAILY_CONTRIBUTION_KES || '39', 10) || 39);
+async function fbHasDayPass(env, psid) {
+  if (!env.PAYSTACK_SECRET_KEY || env.FB_FREE === '1') return true;   // payments off (or FB_FREE = 1 while testing): everything stays open
+  await ensurePayTables(env);
+  const r = await env.DB.prepare("SELECT 1 AS x FROM unlocks u JOIN profiles p ON p.id = u.profile_id WHERE p.device_id = ? AND u.job_id LIKE 'day_%' AND u.created_at > ?").bind(fbDev(psid), Date.now() - DAY_MS).first();
+  return !!r;
+}
+const fbAskContribution = (env, psid) => fbButtons(env, psid,
+  `To support the continued service of job hunting, we charge a daily contribution of KSH ${dailyKes(env)}.\n\nThis contribution includes:\n•  All your matched opportunities\n•  A CV and cover letter tailored for each opportunity`,
+  [pbtn('Pay Contribution', 'PAY_DAY')]);
+
+async function fbPayDay(env, ctx, psid, phoneIn) {
+  if (await fbHasDayPass(env, psid)) return fbFindOpps(env, ctx, psid, null);   // already paid today
+  await ensureAffTables(env);
+  const prow = await env.DB.prepare('SELECT id, email, phone, referred_by FROM profiles WHERE device_id = ?').bind(fbDev(psid)).first();
+  if (!prow) return fbStartOnboarding(env, psid, "Great 😊, let's create you a career profile to find opportunities that match your skills.\n\nAwesome 😊");
+  const phone = kePhone(phoneIn || prow.phone);
+  if (!phone) {   // no usable Safaricom number on the profile: ask for one
+    await fbStateSet(env, psid, { flow: 'payphone' });
+    return fbText(env, psid, 'Please type the M-PESA number you would like to pay with, eg. 0712 345 678');
+  }
+  await fbStateClear(env, psid);
+  const now = Date.now();
+  const open = await env.DB.prepare("SELECT reference FROM payments WHERE profile_id = ? AND job_id LIKE 'day_%' AND status = 'pending' AND created_at > ? LIMIT 1").bind(prow.id, now - 90000).first();
+  if (open) return fbText(env, psid, 'An M-PESA prompt is already on its way to your phone 📱 Please enter your M-PESA PIN to complete the payment.');   // a double tap must not charge twice
+  const recent = await env.DB.prepare('SELECT COUNT(*) AS n FROM payments WHERE profile_id = ? AND created_at > ?').bind(prow.id, now - 600000).first();
+  if (recent && recent.n >= 5) return fbText(env, psid, 'Too many attempts. Please wait a few minutes and try again 🙏');
+  let aff = null;
+  if (prow.referred_by) {
+    aff = await env.DB.prepare('SELECT a.profile_id, a.phone, a.split_code, p.email FROM affiliates a JOIN profiles p ON p.id = a.profile_id WHERE a.profile_id = ?').bind(prow.referred_by).first();
+    if (aff && (aff.phone === phone || (aff.email && prow.email && String(aff.email).toLowerCase() === String(prow.email).toLowerCase()))) aff = null;   // paying for yourself earns nothing
+  }
+  const kes = dailyKes(env);
+  let ref = 'day_' + now.toString(36) + [...crypto.getRandomValues(new Uint8Array(6))].map(x => x.toString(16).padStart(2, '0')).join('');
+  await env.DB.prepare("INSERT INTO payments (reference, profile_id, job_id, amount, currency, status, created_at, aff_id, split_on) VALUES (?, ?, ?, ?, 'KES', 'pending', ?, ?, ?)").bind(ref, prow.id, ref, kes * 100, now, aff ? aff.profile_id : null, aff && aff.split_code ? 1 : 0).run();   // job_id = the reference: the unlock it creates is the day pass
+  const body = { email: prow.email || `p${prow.id}@chaniajobsai.co.ke`, amount: kes * 100, currency: 'KES', reference: ref, mobile_money: { phone, provider: 'mpesa' }, metadata: { profile_id: prow.id, kind: 'daily', channel: 'messenger' } };
+  if (aff && aff.split_code) body.split_code = aff.split_code;
+  let ch = await paystack(env, '/charge', 'POST', body);
+  if (!ch.ok && body.split_code) {   // Paystack refused the split: charge normally, the affiliate's share is recorded as owed
+    const ref2 = ref + 'b';
+    await env.DB.prepare('UPDATE payments SET reference = ?, job_id = ?, split_on = 0 WHERE reference = ?').bind(ref2, ref2, ref).run();
+    ref = ref2; body.reference = ref2; delete body.split_code;
+    ch = await paystack(env, '/charge', 'POST', body);
+  }
+  const st = String((ch.data && ch.data.status) || '');
+  console.log('fb pay: Paystack charge reply', ref, 'ok=' + ch.ok, 'status=' + st, 'message=' + ch.message);
+  if (!ch.ok || st === 'failed') {
+    await env.DB.prepare("UPDATE payments SET status = 'failed', fb_told = 1 WHERE reference = ?").bind(ref).run();
+    return fbButtons(env, psid, 'We could not send the M-PESA prompt to ' + phone.replace('+254', '0') + '. Please check that the number is a Safaricom line and try again 🙏', [pbtn('Pay Contribution', 'PAY_DAY')]);
+  }
+  if (st === 'success') return fbDayPaid(env, ctx, ref, await settlePayment(env, ref));
+  await fbText(env, psid, `An M-PESA prompt for KSH ${kes} has been sent to ${phone.replace('+254', '0')} 📱\n\nPlease enter your M-PESA PIN to complete the payment.`);
+  if (ctx) ctx.waitUntil((async () => {   // the Paystack webhook normally confirms; this short check covers a slow or missing webhook
+    for (let i = 0; i < 5; i++) {
+      await new Promise(r => setTimeout(r, 5000));
+      const out = await settlePayment(env, ref).catch(() => null);
+      if (out === 'success' || out === 'failed') return fbDayPaid(env, ctx, ref, out);
+    }
+  })().catch(e => console.log('fb pay check failed', String((e && e.message) || e))));
+}
+
+// Runs when a daily contribution is settled (webhook, quick check or instant success). Messenger hears about each payment once.
+async function fbDayPaid(env, ctx, ref, outcome) {
+  if (outcome !== 'success' && outcome !== 'failed') return;   // 'expired' is not final: a late M-PESA confirmation can still arrive
+  const row = await env.DB.prepare('SELECT pr.device_id FROM payments p JOIN profiles pr ON pr.id = p.profile_id WHERE p.reference = ?').bind(ref).first();
+  if (!row || !String(row.device_id).startsWith('fb:')) return;   // PWA payments are not told here
+  const claim = await env.DB.prepare('UPDATE payments SET fb_told = 1 WHERE reference = ? AND fb_told IS NULL').bind(ref).run();
+  if (!claim.meta || !claim.meta.changes) return;   // already told
+  const psid = String(row.device_id).slice(3);
+  if (outcome !== 'success') return fbButtons(env, psid, 'The payment was not completed 😔 Tap Pay Contribution to try again.', [pbtn('Pay Contribution', 'PAY_DAY')]);
+  const d = await fbMatches(env, ctx, psid);
+  if (!d || !(d.matches || []).length) return fbText(env, psid, 'Thank you 😊 Your contribution has been received. Your opportunities will appear here as soon as they are ready.\n\nChania AI');
+  return fbShowMatches(env, psid, d);
+}
+
+// The morning message, sent with the 04:00 release (NOTIFY_CRON). Messenger only allows a business to message someone within 24 hours of their last message or tap,
+// so it goes to people who used the bot in the last 24 hours; everyone else still gets their push or SMS from notifyPending.
+async function fbMorning(env) {
+  await env.DB.prepare('CREATE TABLE IF NOT EXISTS fb_seen (psid TEXT PRIMARY KEY, at INTEGER NOT NULL)').run();
+  await ensureMatchCols(env);
+  const now = Date.now();
+  const { results } = await env.DB.prepare(`
+    SELECT s.psid, p.full_name, (SELECT COUNT(*) FROM matches m WHERE m.profile_id = p.id AND m.created_at > ?1
+      AND NOT EXISTS (SELECT 1 FROM applications a WHERE a.profile_id = p.id AND a.job_id = m.job_id)) AS n
+    FROM fb_seen s JOIN profiles p ON p.device_id = 'fb:' || s.psid
+    WHERE s.at > ?2 AND p.status = 'submitted' LIMIT 500`).bind(now - DAY_MS, now - DAY_MS + 15 * 60000).all();   // 15 minutes spare so the window is still open when the message lands
+  let sent = 0;
+  for (const r of results || []) {
+    const n = Math.min(r.n, 10);   // the carousel shows up to 10
+    if (!n) continue;
+    const first = String(r.full_name || '').trim().split(/\s+/)[0] || 'there';
+    const ok = await fbButtons(env, r.psid, `Good Morning ${first}, we have found ${n} ${n === 1 ? 'opportunity' : 'opportunities'} matching your career profile today. Take time to review and apply.`, [pbtn('View Opportunities', 'FIND_OPPS')]);
+    if (ok) sent++;
+  }
+  console.log('fb morning: sent', sent, 'of', (results || []).length);
 }
 
 const FB_LINE = '━━━━━━━━━━━━━━';
@@ -3032,7 +3134,12 @@ async function fbHandleEvent(env, ctx, ev) {
   const text = ev.message && ev.message.text;
   const payload = ev.postback ? ev.postback.payload : (ev.message && ev.message.quick_reply ? ev.message.quick_reply.payload : null);
   const st = await fbStateGet(env, psid);
+  await env.DB.prepare('CREATE TABLE IF NOT EXISTS fb_seen (psid TEXT PRIMARY KEY, at INTEGER NOT NULL)').run();
+  await env.DB.prepare('INSERT OR REPLACE INTO fb_seen (psid, at) VALUES (?, ?)').bind(psid, Date.now()).run();   // opens Messenger's 24-hour window for the morning message
   if (payload === 'FIND_OPPS') return fbFindOpps(env, ctx, psid, st);
+  if (payload === 'PAY_DAY') return fbPayDay(env, ctx, psid);
+  if (st && st.flow === 'payphone' && text) return kePhone(text) ? fbPayDay(env, ctx, psid, text) : fbText(env, psid, 'That number does not look right. Please type a Safaricom number, eg. 0712 345 678');
+  if (payload && (payload.startsWith('JOB:') || payload.startsWith('APPLY:')) && !(await fbHasDayPass(env, psid))) return fbAskContribution(env, psid);   // old cards stay closed until today's contribution is paid
   if (payload === 'MY_PROFILE') return fbMyProfile(env, ctx, psid, st);
   if (payload === 'EDIT_PROFILE') return fbStartOnboarding(env, psid, 'No problem 😊 Let us go through your details again.\n\nAwesome 😊');
   if (payload === 'SUBMIT_PROFILE') return fbSubmit(env, ctx, psid, st);
@@ -3082,7 +3189,7 @@ const worker = {
       if (url.pathname === '/auth/google' && req.method === 'POST') return handleGoogleAuth(req, env);
       if (url.pathname === '/pay/start' && req.method === 'POST') return handlePayStart(req, env);
       if (url.pathname === '/pay/status' && req.method === 'POST') return handlePayStatus(req, env);
-      if (url.pathname === '/pay/webhook' && req.method === 'POST') return handlePayWebhook(req, env);
+      if (url.pathname === '/pay/webhook' && req.method === 'POST') return handlePayWebhook(req, env, ctx);
       if (url.pathname === '/affiliate/join' && req.method === 'POST') return handleAffiliateJoin(req, env);
       if (url.pathname === '/affiliate/dashboard' && req.method === 'POST') return handleAffiliateDashboard(req, env);
       if (url.pathname === '/referral/claim' && req.method === 'POST') return handleReferralClaim(req, env);
@@ -3382,7 +3489,7 @@ const worker = {
     }
   },
   async scheduled(evt, env, ctx) {
-    if (evt && evt.cron === NOTIFY_CRON) { ctx.waitUntil(notifyPending(env)); return; }
+    if (evt && evt.cron === NOTIFY_CRON) { ctx.waitUntil(Promise.all([notifyPending(env), fbMorning(env).catch(e => console.log('fb morning failed', String((e && e.message) || e)))])); return; }
     if (evt && evt.cron === SWEEP_CRON) {
       ctx.waitUntil(env.MATCH_QUEUE ? startFullMatch(env, false) : sweepProfiles(env, Math.min(Math.max(parseInt(env.SWEEP_BATCH || '25', 10) || 25, 1), 40)));   // without the queue: old one-chunk sweep
       return;
