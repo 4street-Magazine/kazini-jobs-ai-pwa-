@@ -35,11 +35,11 @@ max_batch_size = 10
 max_retries = 3
 
 # Cron runs in UTC.
-# 12:02 UTC = 15:02 EAT -> prune, retry, and pull jobs from Bright Data
-# 14:00 UTC = 17:00 EAT -> daily match (must equal SWEEP_CRON in index.js)
-# 17:06 UTC = 20:06 EAT -> matches released: send push / SMS (must equal NOTIFY_CRON in index.js)
+# 20:00 UTC = 23:00 EAT -> prune, retry, and pull jobs from Bright Data (each new job is matched as it arrives)
+# 22:00 UTC = 01:00 EAT -> full daily match of every profile (must equal SWEEP_CRON in index.js)
+# 01:00 UTC = 04:00 EAT -> matches released: Messenger "Good Morning" message + push / SMS (must equal NOTIFY_CRON in index.js)
 [triggers]
-crons = ["2 12 * * *", "0 14 * * *", "6 17 * * *"]
+crons = ["0 20 * * *", "0 22 * * *", "0 1 * * *"]
 
 [vars]
 ALLOWED_ORIGIN = "*"
