@@ -1332,7 +1332,8 @@ const MESSENGER_KB = `
 ON FACEBOOK MESSENGER (this conversation is in Messenger, so these facts replace the app tabs and the pricing above)
 - The user chats with Chania AI on Messenger. The menu has two buttons: "My Opportunities" (today's matched jobs) and "My Profile" (view or edit the career profile).
 - New jobs are pulled and matched every night, and every morning at 4 am the user gets a "Good Morning" message with the number of opportunities found and a "My Opportunities" button.
-- PRICING ON MESSENGER: a daily contribution of KSh ${'${KES}'} paid by M-Pesa prompt. It includes all the user's opportunities for today and a CV and cover letter tailored for each opportunity. Nothing is charged on a day with no matches.
+- FREE TRIAL: every new user gets 2 days (48 hours) free, starting the moment they submit their profile. The daily contribution starts when the 48 hours are over.
+- PRICING ON MESSENGER: after the free trial, a daily contribution of KSh ${'${KES}'} paid by M-Pesa prompt. It includes all the user's opportunities for today and a CV and cover letter tailored for each opportunity. Nothing is charged on a day with no matches.
 - To pay, the user taps "Pay Contribution"; an M-Pesa prompt appears on their phone and they enter their PIN only on that prompt.
 - To apply, the user taps "View Job" on a job card and then "Apply Job"; the tailored CV and cover letter are sent in the chat.
 - If the user wants jobs or a profile, tell them to tap "My Opportunities" or "My Profile" below.`.trim();
@@ -2533,7 +2534,7 @@ async function fbSubmit(env, ctx, psid, st) {
   if (!st || !st.profile) return fbWelcome(env, psid);
   await saveProfile(env, ctx, { deviceId: fbDev(psid), status: 'submitted', profile: st.profile });
   await fbStateClear(env, psid);
-  await fbButtons(env, psid, 'Confirmed 🎉\n\nYou have successfully created your career profile! Every night I will look for opportunities that match your profile. Until then, enjoy a nice time.\n\nChania AI 😊', [pbtn('My Opportunities', 'FIND_OPPS')]);
+  await fbButtons(env, psid, 'Confirmed 🎉\n\nYou have successfully created your career profile! Every night I will look for opportunities that match your profile. Enjoy your first 2 days free 🎁\n\nUntil then, enjoy a nice time.\n\nChania AI 😊', [pbtn('My Opportunities', 'FIND_OPPS')]);
   // New users do not wait for 4 am: matching takes a few seconds after submitting, so check a few times and send what is found.
   for (const wait of (env.FB_POLL_MS ? String(env.FB_POLL_MS).split(',').map(Number) : [3000, 5000, 7000])) {
     await new Promise(r => setTimeout(r, wait));
@@ -2564,14 +2565,25 @@ async function fbFindOpps(env, ctx, psid, st) {
 /* ---------- Messenger daily contribution: one M-PESA payment (DAILY_CONTRIBUTION_KES, default 39) opens all of today's matches,
    with a tailored CV and cover letter for each, for 24 hours. Without PAYSTACK_SECRET_KEY nothing is charged. ---------- */
 const dailyKes = env => Math.max(1, parseInt(env.DAILY_CONTRIBUTION_KES || '39', 10) || 39);
+// Free trial: TRIAL_DAYS (default 2) days of 24 hours each, starting the moment the profile is first submitted (day 1 = the first 24 hours).
+// Submitted on Monday at 10 pm: free until Wednesday at 10 pm, whatever time they signed up.
+const trialDays = env => Math.max(0, parseInt(env.TRIAL_DAYS ?? '2', 10) || 0);
+const trialEnd = (env, submittedAt) => submittedAt + trialDays(env) * DAY_MS;
+async function fbOnTrial(env, psid) {
+  if (!trialDays(env)) return false;
+  await ensureEarly(env);
+  const r = await env.DB.prepare('SELECT e.at FROM early_access e JOIN profiles p ON p.id = e.profile_id WHERE p.device_id = ?').bind(fbDev(psid)).first();   // early_access.at = the first submission, never reset by edits
+  return !!(r && Date.now() < trialEnd(env, r.at));
+}
 async function fbHasDayPass(env, psid) {
   if (!env.PAYSTACK_SECRET_KEY || env.FB_FREE === '1') return true;   // payments off (or FB_FREE = 1 while testing): everything stays open
+  if (await fbOnTrial(env, psid)) return true;   // new users: free trial
   await ensurePayTables(env);
   const r = await env.DB.prepare("SELECT 1 AS x FROM unlocks u JOIN profiles p ON p.id = u.profile_id WHERE p.device_id = ? AND u.job_id LIKE 'day_%' AND u.created_at > ?").bind(fbDev(psid), Date.now() - DAY_MS).first();
   return !!r;
 }
 const fbAskContribution = (env, psid) => fbButtons(env, psid,
-  `To support the continued service of job hunting, we charge a daily contribution of KSH ${dailyKes(env)}.\n\nThis contribution includes:\n•  All your opportunities for today\n•  A CV and cover letter tailored for each opportunity`,
+  `To support the continued service of job hunting, we charge a daily contribution of KSH ${dailyKes(env)}.\n\nThis contribution includes:\n•  Your job opportunities today\n•  A CV and cover letter tailored for each opportunity`,
   [pbtn('Pay Contribution', 'PAY_DAY')]);
 
 async function fbPayDay(env, ctx, psid, phoneIn) {
