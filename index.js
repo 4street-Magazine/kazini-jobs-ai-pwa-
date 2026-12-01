@@ -2429,7 +2429,7 @@ const FB_WARM = ['Great 😊', 'Nice one 👌', 'Perfect! 🔥', 'Wonderful! �
 const FB_WHEN = { we: p => p.work_experience === 'Yes', cw: p => p.currently_working === 'Yes', proj: p => p.projects === 'Yes' };
 // Same questions, order and conditions as the PWA onboarding (STEPS / PJ in indexbest.html).
 const FB_STEPS = [
-  { k: 'full_name', q: 'So, what is your full name?', ex: 'eg. John Kamau' },
+  { k: 'full_name', q: 'What is your full name?', ex: 'eg. John Kamau' },
   { k: 'education', q: 'What is your highest education level?', opts: ['Kcse', 'Diploma', 'Degree', 'Masters', 'PHD'] },
   { k: 'institution', q: 'Which institution did you attend?' },
   { k: 'course', q: 'What did you study?' },
@@ -2554,7 +2554,7 @@ const fbPct = m => m.open_entry ? 'Open • Entry level' : `${Math.round((m.scor
 async function fbFindOpps(env, ctx, psid, st) {
   if (st && st.flow === 'onboarding') return fbAsk(env, psid, st.Q[st.qi], "Let's finish your profile first 😊");
   const row = await env.DB.prepare('SELECT status FROM profiles WHERE device_id = ?').bind(fbDev(psid)).first();
-  if (!row || row.status !== 'submitted') return fbStartOnboarding(env, psid, "Great 😊, let's create you a career profile to find opportunities that match your skills.\n\nAwesome 😊");
+  if (!row || row.status !== 'submitted') return fbStartOnboarding(env, psid, "Great 😊, let's create you a career profile to find opportunities that match your skills.");
   const d = await fbMatches(env, ctx, psid);
   if (!d) return fbText(env, psid, "I'm having trouble reaching the opportunities right now. Please try again in a moment 🙏");
   if (d.state === 'working') return fbText(env, psid, "I'm still hunting 😊 Your new matches are released every morning at 4 am. Please check in again then!\n\nChania AI");
@@ -2590,7 +2590,7 @@ async function fbPayDay(env, ctx, psid, phoneIn) {
   if (await fbHasDayPass(env, psid)) return fbFindOpps(env, ctx, psid, null);   // already paid today
   await ensureAffTables(env);
   const prow = await env.DB.prepare('SELECT id, email, phone, referred_by FROM profiles WHERE device_id = ?').bind(fbDev(psid)).first();
-  if (!prow) return fbStartOnboarding(env, psid, "Great 😊, let's create you a career profile to find opportunities that match your skills.\n\nAwesome 😊");
+  if (!prow) return fbStartOnboarding(env, psid, "Great 😊, let's create you a career profile to find opportunities that match your skills.");
   const phone = kePhone(phoneIn || prow.phone);
   if (!phone) {   // no usable Safaricom number on the profile: ask for one
     await fbStateSet(env, psid, { flow: 'payphone' });
@@ -3173,7 +3173,7 @@ async function fbApplied(env, psid, jobId) {
 async function fbMyProfile(env, ctx, psid, st) {
   if (st && st.flow === 'onboarding') return fbAsk(env, psid, st.Q[st.qi], "Let's finish your profile first 😊");
   const row = await env.DB.prepare('SELECT status, data FROM profiles WHERE device_id = ?').bind(fbDev(psid)).first();
-  if (!row || row.status !== 'submitted') return fbStartOnboarding(env, psid, "Let us set up your profile 😊\n\nAwesome 😊");
+  if (!row || row.status !== 'submitted') return fbStartOnboarding(env, psid, "Let us set up your profile 😊");
   let p = {}; try { p = JSON.parse(row.data || '{}'); } catch (e) {}
   return fbButtons(env, psid, 'Here is your career profile:\n\n' + fbSummary(p), [pbtn('My Opportunities', 'FIND_OPPS'), pbtn('Edit Profile', 'EDIT_PROFILE')]);
 }
@@ -3191,7 +3191,7 @@ async function fbHandleEvent(env, ctx, ev) {
   if (st && st.flow === 'payphone' && text) return kePhone(text) ? fbPayDay(env, ctx, psid, text) : fbText(env, psid, 'That number does not look right. Please type a Safaricom number, eg. 0712 345 678');
   if (payload && (payload.startsWith('JOB:') || payload.startsWith('APPLY:')) && !(await fbHasDayPass(env, psid))) return fbAskContribution(env, psid);   // old cards stay closed until today's contribution is paid
   if (payload === 'MY_PROFILE') return fbMyProfile(env, ctx, psid, st);
-  if (payload === 'EDIT_PROFILE') return fbStartOnboarding(env, psid, 'No problem 😊 Let us go through your details again.\n\nAwesome 😊');
+  if (payload === 'EDIT_PROFILE') return fbStartOnboarding(env, psid, 'No problem 😊 Let us go through your details again.');
   if (payload === 'SUBMIT_PROFILE') return fbSubmit(env, ctx, psid, st);
   if (payload && payload.startsWith('JOB:')) return fbJobDetails(env, ctx, psid, payload.slice(4));
   if (payload && payload.startsWith('APPLY:')) return fbApply(env, ctx, psid, payload.slice(6));
