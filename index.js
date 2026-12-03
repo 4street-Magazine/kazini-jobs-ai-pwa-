@@ -3198,6 +3198,11 @@ async function fbHandleEvent(env, ctx, ev) {
   if (payload && payload.startsWith('APPLIED:')) return fbApplied(env, psid, payload.slice(8));
   if (st && st.flow === 'onboarding' && text) return fbAnswer(env, ctx, psid, text, st);
   if (st && st.flow === 'review' && text) return /submit|confirm|done|yes/i.test(text) ? fbSubmit(env, ctx, psid, st) : fbButtons(env, psid, 'Tap Submit Profile when you are happy with your details 😊', [pbtn('Submit Profile', 'SUBMIT_PROFILE')]);
+  if (text && !payload && !(st && st.flow && st.flow !== 'chat')) {   // typed fallbacks for the two menu buttons, in case a client does not send button taps
+    const t = text.trim().toLowerCase().replace(/[^a-z ]/g, '').trim();
+    if (/^(my )?opportunit(y|ies)$|^(find )?(me )?(jobs|opportunities)$/.test(t)) return fbFindOpps(env, ctx, psid, st);
+    if (/^(my )?profile$/.test(t)) return fbMyProfile(env, ctx, psid, st);
+  }
   if (text && !payload && !(st && st.flow && st.flow !== 'chat') && !FB_GREETING.test(text.trim())) return fbChat(env, psid, text, st);   // a question: answered by Gemini (Workers AI if Gemini fails), like the PWA chat
   if (payload === 'GET_STARTED' || ev.message || ev.postback) return fbWelcome(env, psid);
 }
