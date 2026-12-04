@@ -2794,11 +2794,12 @@ async function fbShowMatches(env, psid, d) {
   const codes = {}, order = [];   // job numbers from 8 (8-17 for the 10 shown a day), kept per person: typing one opens that job from anywhere in the chat
   const lines = list.map((m, i) => {
     const code = String(8 + i); codes[code] = String(m.id); order.push(String(m.id));
-    const sub = [fbPct(m), m.unlocked ? m.company : '*****', fbCleanLoc(m.location), m.free ? 'Your free job' : ''].filter(Boolean).join(' • ');
-    return `${code}: ${fbTitle(m)}\n      ${sub}`;
+    const sub = [m.unlocked ? m.company : '*****', fbCleanLoc(m.location).split(',')[0].trim(), m.free ? 'Your free job' : ''].filter(Boolean).join(' • ');
+    return `${code}: ${fbBold(fbTitle(m))}\n      ${sub}`;
   });
   await fbStateSet(env, 'jobs:' + psid, { codes, order, cur: null, at: Date.now() });
-  return fbText(env, psid, 'Great 😊, I have found these opportunities for you today. Best of luck to you!\n\n' + lines.join('\n\n') + '\n\nType the job number to view full details.');
+  // bold letters count double towards Messenger's size limit, so a long list goes out in parts, split between jobs
+  for (const c of fbChunks('Great 😊, I have found these opportunities for you today. Best of luck to you!\n\n' + lines.join('\n\n') + '\n\nType the job number to view full details.', 1900)) await fbText(env, psid, c);
 }
 
 // Same order as the PWA job screen: match score and salary, title and company, the description sections, then Apply ("Why this job matches you" is left out on Messenger).
@@ -2825,6 +2826,16 @@ function fbChunks(text, max = 1800) {
 
 const fbFind = (d, id) => { if (!d) return null; const a = (d.matches || []).find(x => String(x.id) === String(id)); if (a) return a; const b = (d.applied || []).find(x => String(x.id) === String(id)); return b ? Object.assign({}, b, { unlocked: true }) : null; };   // applied jobs are always open
 
+// Remembers where this job sits in today's list, so 00 moves to the one after it; no line on the last job.
+async function fbNextLines(env, psid, jobId) {
+  const js = await fbStateGet(env, 'jobs:' + psid);
+  const at = js && Array.isArray(js.order) ? js.order.indexOf(String(jobId)) : -1;
+  if (at < 0) return [];
+  js.cur = String(jobId);
+  await fbStateSet(env, 'jobs:' + psid, js);
+  return js.order[at + 1] ? ['00: Next job'] : [];
+}
+
 async function fbJobDetails(env, ctx, psid, jobId) {
   await fbAction(env, psid, 'typing_on');
   const d = await fbMatches(env, ctx, psid);
@@ -2842,13 +2853,7 @@ async function fbJobDetails(env, ctx, psid, jobId) {
     for (const sec of ins.sections) blocks.push(fbBox(sec.title || 'About the job') + '\n\n' + (sec.items ? sec.items.map(i => fbTick(sec.title) + i).join('\n') : (sec.paragraphs || []).join('\n\n')));
   } else blocks.push(fbBox('About the job') + '\n\n' + (clean(m.description || '') || 'No description provided.').slice(0, 1500));
   for (const c of fbChunks(blocks.join('\n\n'))) await fbText(env, psid, c);
-  const js = await fbStateGet(env, 'jobs:' + psid);   // where this job sits in today's list, so 00 can move to the next one
-  let nextId = null;
-  if (js && Array.isArray(js.order)) {
-    const at = js.order.indexOf(String(m.id));
-    if (at >= 0) { js.cur = String(m.id); nextId = js.order[at + 1] || null; await fbStateSet(env, 'jobs:' + psid, js); }
-  }
-  return fbButtons(env, psid, 'Ready to apply?', [pbtn('Apply Job', 'APPLY:' + m.id)], { lines: nextId ? ['00: Next job'] : [] });
+  return fbButtons(env, psid, 'Ready to apply?', [pbtn('Apply Job', 'APPLY:' + m.id)], { lines: await fbNextLines(env, psid, m.id) });
 }
 
 /* ---------- Minimal PDF writer: text only, standard Helvetica fonts, so a CV can be sent as a file ---------- */
@@ -3258,12 +3263,12 @@ async function fbApply(env, ctx, psid, jobId) {
   if (m.apply_url) {
     // jobs with an apply link: the PWA shows this "ready to complete" preview and sends the person to the employer's portal
     return fbButtons(env, psid, `${fbBold('You are now ready to complete the application.')}\n\nWhen you reply with the number below you will be redirected to the employer's portal and complete the application.\n\nWe wish you success. Good luck! 👊`,
-      [pbtn('Complete Application', 'LINK:' + m.id)]);
+      [pbtn('Complete Application', 'LINK:' + m.id)], { lines: await fbNextLines(env, psid, m.id) });
   }
   // jobs without a link: the PWA's email preview, with the same subject and body
   await fbText(env, psid, [fbHead('Application message'), '', `Subject: Application: ${m.title} – ${docs.name || 'Applicant'}`, '',
     c.greeting || 'Dear Hiring Manager,', '', (c.paragraphs || []).join('\n\n'), '', c.closing || 'Sincerely,', c.name || docs.name || '', '', `Attachments: ${cvName}, ${coverName}`].join('\n'));
-  return fbText(env, psid, 'Good luck! 👊');
+  return fbText(env, psid, ['Good luck! 👊', ...(await fbNextLines(env, psid, m.id))].join('\n\n'));
 }
 
 async function fbApplied(env, psid, jobId) {
