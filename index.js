@@ -1338,7 +1338,7 @@ If the user wants to find jobs or create a profile, tell them to tap "Create Pro
 const MESSENGER_KB = `
 ON FACEBOOK MESSENGER (this conversation is in Messenger, so these facts replace the app tabs and the pricing above)
 - The user chats with Chania AI on Messenger. The menu has these choices: "My Opportunities" (today's matched jobs), "My Career Profile" (view or edit the career profile) and "FAQs".
-- New jobs are pulled and matched every night, and every morning at 4 am the user gets a "Good Morning" message with the number of opportunities found and a "My Opportunities" button.
+- Chania AI hunts for opportunities for the user 24/7, every day, and messages them every morning whenever it finds matches. Do not describe when or how jobs are collected and matched.
 - FREE TRIAL: every new user gets 2 days (48 hours) free, starting the moment they submit their profile. The daily contribution starts when the 48 hours are over.
 - PRICING ON MESSENGER: after the free trial, a daily contribution of KSh ${'${KES}'} paid by M-Pesa prompt. It includes all the user's opportunities for today and a CV and cover letter tailored for each opportunity. Nothing is charged on a day with no matches.
 - To pay, the user taps "Pay Contribution"; an M-Pesa prompt appears on their phone and they enter their PIN only on that prompt.
@@ -2446,8 +2446,7 @@ const FB_MENU = [
 function fbFaqs(env, psid) {
   const days = trialDays(env);
   const faqs = [
-    ['What is Chania AI?', 'I find job opportunities that match your career profile and help you apply for them.'],
-    ['How many opportunities do I get?', `Up to ${showCap(env)} a day. Any other matches are kept for the following days.`],
+    ['What is Chania AI?', 'I hunt job opportunities that match your career profile 24/7, message you every morning whenever I find matches, and help you apply for them.'],
     ['How much does it cost?', `${days ? `Your first ${days} days are free. After that there is` : 'There is'} a daily contribution of KSH ${dailyKes(env)}, paid by M-PESA. Nothing is charged until you enter your M-PESA PIN.`],
     ['What does the contribution include?', "Your job opportunities for the day, plus a CV and cover letter tailored for each one."],
     ['How do I apply?', 'Type a job number to see its details, then follow the steps under Apply Job.'],
@@ -2586,7 +2585,7 @@ async function fbSubmit(env, ctx, psid, st) {
   if (!st || !st.profile) return fbWelcome(env, psid);
   await saveProfile(env, ctx, { deviceId: fbDev(psid), status: 'submitted', profile: st.profile });
   await fbStateClear(env, psid);
-  await fbButtons(env, psid, 'Confirmed 🎉\n\nYou have successfully created your career profile! Every night I will look for opportunities that match your profile. Enjoy your first 2 days free 🎁\n\nUntil then, enjoy a nice time.\n\nChania AI 😊', [pbtn('My Opportunities', 'FIND_OPPS')]);
+  await fbButtons(env, psid, 'Confirmed 🎉\n\nYou have successfully created your career profile! I am now hunting opportunities for you 24/7, and I will message you every morning whenever I find matches. Enjoy your first 2 days free 🎁\n\nUntil then, enjoy a nice time.\n\nChania AI 😊', [pbtn('My Opportunities', 'FIND_OPPS')]);
   // New users do not wait for 4 am: matching takes a few seconds after submitting, so check a few times and send what is found.
   for (const wait of (env.FB_POLL_MS ? String(env.FB_POLL_MS).split(',').map(Number) : [3000, 5000, 7000])) {
     await new Promise(r => setTimeout(r, wait));
@@ -2609,7 +2608,7 @@ async function fbFindOpps(env, ctx, psid, st) {
   if (!row || row.status !== 'submitted') return fbStartOnboarding(env, psid, "Great 😊, let's create you a career profile to find opportunities that match your skills.");
   const d = await fbMatches(env, ctx, psid);
   if (!d) return fbText(env, psid, "I'm having trouble reaching the opportunities right now. Please try again in a moment 🙏");
-  if (d.state === 'working') return fbText(env, psid, "I'm still hunting 😊 Your new matches are released every morning at 4 am. Please check in again then!\n\nChania AI");
+  if (d.state === 'working') return fbText(env, psid, "I'm hunting opportunities for you 24/7 😊 I will message you every morning whenever I find matches.\n\nChania AI");
   if ((d.matches || []).length && !(await fbHasDayPass(env, psid))) return fbAskContribution(env, psid);   // nothing is charged when there are no matches
   return fbShowMatches(env, psid, d);
 }
