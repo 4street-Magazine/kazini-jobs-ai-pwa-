@@ -1337,13 +1337,13 @@ If the user wants to find jobs or create a profile, tell them to tap "Create Pro
 // In Messenger the app tabs and per-job pricing do not apply: this replaces them for chats there
 const MESSENGER_KB = `
 ON FACEBOOK MESSENGER (this conversation is in Messenger, so these facts replace the app tabs and the pricing above)
-- The user chats with Chania AI on Messenger. The menu has two buttons: "My Opportunities" (today's matched jobs) and "My Profile" (view or edit the career profile).
+- The user chats with Chania AI on Messenger. The menu has these choices: "My Opportunities" (today's matched jobs), "My Career Profile" (view or edit the career profile) and "FAQs".
 - New jobs are pulled and matched every night, and every morning at 4 am the user gets a "Good Morning" message with the number of opportunities found and a "My Opportunities" button.
 - FREE TRIAL: every new user gets 2 days (48 hours) free, starting the moment they submit their profile. The daily contribution starts when the 48 hours are over.
 - PRICING ON MESSENGER: after the free trial, a daily contribution of KSh ${'${KES}'} paid by M-Pesa prompt. It includes all the user's opportunities for today and a CV and cover letter tailored for each opportunity. Nothing is charged on a day with no matches.
 - To pay, the user taps "Pay Contribution"; an M-Pesa prompt appears on their phone and they enter their PIN only on that prompt.
 - To apply, the user taps "View Job" on a job card and then "Apply Job"; the tailored CV and cover letter are sent in the chat.
-- If the user wants jobs or a profile, tell them to tap "My Opportunities" or "My Profile" below.`.trim();
+- If the user wants jobs or a profile, tell them to tap "My Opportunities" or "My Career Profile" below.`.trim();
 
 function chatSystem(env, step, channel) {
   const support = env.SUPPORT_CONTACT ? `\nSupport contact: ${env.SUPPORT_CONTACT}` : '';
@@ -2438,12 +2438,27 @@ async function fbFirstName(env, psid) {
 
 const FB_MENU = [
   { type: 'postback', title: 'My Opportunities', payload: 'FIND_OPPS' },
-  { type: 'postback', title: 'My Profile', payload: 'MY_PROFILE' },
+  { type: 'postback', title: 'My Career Profile', payload: 'MY_PROFILE' },
+  { type: 'postback', title: 'FAQs', payload: 'FAQS' },
 ];
+
+// Answers follow the settings the bot charges by (DAILY_CONTRIBUTION_KES, TRIAL_DAYS, SHOW_CAP).
+function fbFaqs(env, psid) {
+  const days = trialDays(env);
+  const faqs = [
+    ['What is Chania AI?', 'I find job opportunities that match your career profile and help you apply for them.'],
+    ['How many opportunities do I get?', `Up to ${showCap(env)} a day. Any other matches are kept for the following days.`],
+    ['How much does it cost?', `${days ? `Your first ${days} days are free. After that there is` : 'There is'} a daily contribution of KSH ${dailyKes(env)}, paid by M-PESA. Nothing is charged until you enter your M-PESA PIN.`],
+    ['What does the contribution include?', "Your job opportunities for the day, plus a CV and cover letter tailored for each one."],
+    ['How do I apply?', 'Type a job number to see its details, then follow the steps under Apply Job.'],
+    ['Can I change my details?', 'Yes. Open My Career Profile and choose Edit Profile.'],
+  ];
+  return fbButtons(env, psid, fbBold('Frequently asked questions') + '\n\n' + faqs.map(f => fbBold(f[0]) + '\n' + f[1]).join('\n\n'), FB_MENU.slice(0, 2));
+}
 
 async function fbWelcome(env, psid) {
   const name = await fbFirstName(env, psid);
-  return fbButtons(env, psid, `Hi ${name} 👋, how can I help you today?`, FB_MENU, { foot: 'Reply with a number.' });
+  return fbButtons(env, psid, `Hi ${name} 😊, how can I help you today?`, FB_MENU, { foot: 'Reply with a number.' });
 }
 
 /* --- profile linking: a Messenger user's profile is the normal profiles row with device_id = 'fb:<psid>' --- */
@@ -2503,7 +2518,7 @@ async function fbButtons(env, psid, text, buttons, more) {
   const lines = list.map((b, i) => `${i + 1}: ${b.title}`).concat((more && more.lines) || []);
   return fbText(env, psid, [String(text), lines.join('\n'), (more && more.foot) || ''].filter(Boolean).join('\n\n'));
 }
-const FB_DEFAULT_MENU = { '1': 'FIND_OPPS', '2': 'MY_PROFILE' };   // what 1 and 2 mean when no other menu is waiting
+const FB_DEFAULT_MENU = { '1': 'FIND_OPPS', '2': 'MY_PROFILE', '3': 'FAQS' };   // what 1, 2 and 3 mean when no other menu is waiting
 const pbtn = (title, payload) => ({ type: 'postback', title, payload });
 
 function fbNext(st) {
@@ -3353,6 +3368,7 @@ async function fbHandleEvent(env, ctx, ev) {
   if (st && st.flow === 'payphone' && text) return kePhone(text) ? fbPayDay(env, ctx, psid, text) : fbText(env, psid, 'That number does not look right. Please type a Safaricom number, eg. 0712 345 678');
   if (payload && (payload.startsWith('JOB:') || payload.startsWith('APPLY:')) && !(await fbHasDayPass(env, psid))) return fbAskContribution(env, psid);   // old cards stay closed until today's contribution is paid
   if (payload === 'MY_PROFILE') return fbMyProfile(env, ctx, psid, st);
+  if (payload === 'FAQS') return fbFaqs(env, psid);
   if (payload === 'EDIT_PROFILE') return fbStartOnboarding(env, psid, 'No problem 😊 Let us go through your details again.');
   if (payload === 'SUBMIT_PROFILE') return fbSubmit(env, ctx, psid, st);
   if (payload && payload.startsWith('JOB:')) return fbJobDetails(env, ctx, psid, payload.slice(4));
@@ -3366,7 +3382,8 @@ async function fbHandleEvent(env, ctx, ev) {
   if (text && !payload && !(st && st.flow && st.flow !== 'chat')) {   // typed fallbacks for the two menu buttons, in case a client does not send button taps
     const t = text.trim().toLowerCase().replace(/[^a-z ]/g, '').trim();
     if (/^(my )?opportunit(y|ies)$|^(find )?(me )?(jobs|opportunities)$/.test(t)) return fbFindOpps(env, ctx, psid, st);
-    if (/^(my )?profile$/.test(t)) return fbMyProfile(env, ctx, psid, st);
+    if (/^(my )?(career )?profile$/.test(t)) return fbMyProfile(env, ctx, psid, st);
+    if (/^faqs?$/.test(t)) return fbFaqs(env, psid);
   }
   if (text && !payload && !(st && st.flow && st.flow !== 'chat') && !FB_GREETING.test(text.trim())) return fbChat(env, psid, text, st);   // a question: answered by Gemini (Workers AI if Gemini fails), like the PWA chat
   if (payload === 'GET_STARTED' || ev.message || ev.postback) return fbWelcome(env, psid);
