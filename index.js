@@ -436,6 +436,7 @@ async function pruneExpired(env) {
     if (!(del && del.meta && del.meta.changes >= 5000)) break;
   }
   await env.DB.prepare('DELETE FROM applications WHERE applied_at < ?').bind(cutoff).run();   // applied jobs go after 24 hours
+  try { await env.DB.prepare('DELETE FROM fb_events WHERE at < ?').bind(Date.now() - 90 * DAY_MS).run(); } catch (e) { /* table not created yet */ }   // chatbot activity log: 90 days
   const iso = new Date(cutoff).toISOString();
   for (const t of ['documents', 'job_matches']) { try { await env.DB.prepare(`DELETE FROM ${t} WHERE created_at < ?`).bind(iso).run(); } catch (e) { /* table not created yet */ } }
   await env.DB.prepare("DELETE FROM vecs WHERE kind = 'j' AND at < ?").bind(Date.now() - Math.max(num(env.JOB_WINDOW_DAYS, 7), 2) * DAY_MS).run();
@@ -1821,12 +1822,6 @@ async function handleReferralClaim(req, env) {
   return json(env, { ok: true, claimed: !!(await claimReferral(env, prow.id, prow.email, b.code)) });
 }
 
-// Owner view: every affiliate, what they earned, and how much of it still has to be paid by hand (earnings whose Paystack split was not applied).
-async function handleAdminAffiliates(env) {
-  await ensureAffTables(env);
-  const r = await env.DB.prepare("SELECT a.code, a.phone, CASE WHEN a.split_code IS NULL THEN 0 ELSE 1 END AS auto_pay, COUNT(e.reference) AS unlocks, COALESCE(SUM(e.net), 0) AS earned, COALESCE(SUM(CASE WHEN e.split_applied = 0 THEN e.net END), 0) AS owed FROM affiliates a LEFT JOIN affiliate_earnings e ON e.affiliate_id = a.profile_id AND e.status = 'earned' GROUP BY a.profile_id ORDER BY earned DESC").all();
-  return json(env, { ok: true, affiliates: (r.results || []).map(x => ({ code: x.code, phone: x.phone, auto_pay: !!x.auto_pay, unlocks: x.unlocks, earned_kes: kesOf(x.earned), owed_by_hand_kes: kesOf(x.owed) })) });
-}
 async function handleAdminAffiliateBanks(env) {
   const out = {};
   for (const q of ['/bank?country=kenya&perPage=100', '/bank?currency=KES&type=mobile_money&perPage=100']) {
@@ -2029,9 +2024,47 @@ async function snapshotDaily(env) {
     }
   } catch (e) { console.log('daily snapshot failed', String((e && e.message) || e)); }
 }
+// Messenger numbers for the dashboard: people, activity per day, what they use, the journey from first hello to paying, and a live feed.
+async function fbStats(env, num, rows, t) {
+  try { await ensureFbEvents(env); } catch (e) { /* the queries below show dashes if the table is missing */ }
+  const DAY = 86400000, d30 = t.today0 - 29 * DAY, U = ' AND kind NOT IN ' + FB_SYSTEM_KINDS;
+  const dayMap = async sql => { const m = {}; (await rows(sql, t.prev0)).forEach(r => { m[r.d] = Number(r.n); }); return m; };
+  const FUNNEL = [['Started chatting', 'new_user'], ['Finished the questions', 'onboarding_done'], ['Submitted a profile', 'profile_submitted'], ['Opened My Opportunities', 'opportunities'], ['Opened a job', 'job_open'], ['Got an M-PESA prompt', 'pay_prompt'], ['Paid', 'pay_success'], ['Got a CV and cover letter', 'cv_sent']];
+  const [users, active0, active7, active30, new0, new7, ev0, ev7, q7, since, dayEvents, dayUsers, dayNew, usage, funnelRows, recent, questions] = await Promise.all([
+    num('SELECT COUNT(*) AS n FROM fb_seen'),
+    num('SELECT COUNT(DISTINCT psid) AS n FROM fb_events WHERE at >= ?' + U, t.today0),
+    num('SELECT COUNT(DISTINCT psid) AS n FROM fb_events WHERE at >= ?' + U, t.wk0),
+    num('SELECT COUNT(DISTINCT psid) AS n FROM fb_events WHERE at >= ?' + U, d30),
+    num("SELECT COUNT(*) AS n FROM fb_events WHERE kind = 'new_user' AND at >= ?", t.today0),
+    num("SELECT COUNT(*) AS n FROM fb_events WHERE kind = 'new_user' AND at >= ?", t.wk0),
+    num('SELECT COUNT(*) AS n FROM fb_events WHERE at >= ?' + U, t.today0),
+    num('SELECT COUNT(*) AS n FROM fb_events WHERE at >= ?' + U, t.wk0),
+    num("SELECT COUNT(*) AS n FROM fb_events WHERE kind = 'question' AND at >= ?", t.wk0),
+    num('SELECT MIN(at) AS n FROM fb_events'),
+    dayMap('SELECT ' + t.dayExpr('at') + ' AS d, COUNT(*) AS n FROM fb_events WHERE at >= ?' + U + ' GROUP BY d'),
+    dayMap('SELECT ' + t.dayExpr('at') + ' AS d, COUNT(DISTINCT psid) AS n FROM fb_events WHERE at >= ?' + U + ' GROUP BY d'),
+    dayMap("SELECT " + t.dayExpr('at') + " AS d, COUNT(*) AS n FROM fb_events WHERE kind = 'new_user' AND at >= ? GROUP BY d"),
+    rows('SELECT kind, COUNT(*) AS n, COUNT(DISTINCT psid) AS p FROM fb_events WHERE at >= ? GROUP BY kind ORDER BY n DESC', t.wk0),
+    rows('SELECT kind, COUNT(DISTINCT psid) AS n FROM fb_events WHERE kind IN (' + FUNNEL.map(() => '?').join(',') + ') GROUP BY kind', ...FUNNEL.map(f => f[1])),
+    rows("SELECT e.at AS at, e.kind AS kind, e.detail AS detail, substr(e.psid, -5) AS id, p.full_name AS name FROM fb_events e LEFT JOIN profiles p ON p.device_id = 'fb:' || e.psid ORDER BY e.id DESC LIMIT 60"),
+    rows("SELECT e.at AS at, e.detail AS detail, substr(e.psid, -5) AS id, p.full_name AS name FROM fb_events e LEFT JOIN profiles p ON p.device_id = 'fb:' || e.psid WHERE e.kind = 'question' ORDER BY e.id DESC LIMIT 15"),
+  ]);
+  const got = {}; funnelRows.forEach(r => { got[r.kind] = Number(r.n); });
+  const who = r => (r.name && String(r.name).trim()) ? String(r.name).trim().split(/\s+/).slice(0, 2).join(' ') : 'User ..' + r.id;
+  return {
+    dayEvents, dayUsers, dayNew,
+    block: {
+      users, active_today: active0, active_7: active7, active_30: active30, new_today: new0, new_7: new7, events_today: ev0, events_7: ev7, questions_7: q7, since,
+      funnel: FUNNEL.map(f => [f[0], got[f[1]] || 0]),
+      usage: usage.map(r => ({ kind: r.kind, n: r.n, people: r.p })),
+      recent: recent.map(r => ({ at: r.at, kind: r.kind, detail: r.detail, who: who(r) })),
+      questions: questions.map(r => ({ at: r.at, detail: r.detail, who: who(r) })),
+    },
+  };
+}
 async function handleAdminOverview(env) {
   if (adminOvCache && Date.now() - adminOvCache.at < 45000) return json(env, adminOvCache.data);   // many people refreshing cost the database one read pass a minute at most
-  await ensurePayTables(env); await ensureAffTables(env); await ensureMatchCols(env); await ensureJobsCreatedCol(env); await ensureSignins(env);
+  await ensurePayTables(env); await ensureMatchCols(env); await ensureJobsCreatedCol(env); await ensureSignins(env);
   await snapshotDaily(env);
   const num = async (sql, ...b) => { try { const r = await env.DB.prepare(sql).bind(...b).first(); return r && r.n != null ? Number(r.n) : 0; } catch (e) { return null; } };
   const rows = async (sql, ...b) => { try { const r = await env.DB.prepare(sql).bind(...b).all(); return r.results || []; } catch (e) { return []; } };
@@ -2039,18 +2072,16 @@ async function handleAdminOverview(env) {
   const real = " AND job_id != '__test__'";
   const dayExpr = col => "strftime('%Y-%m-%d', (" + col + " + 10800000) / 1000, 'unixepoch')";
   const dayMap = async sql => { const m = {}; (await rows(sql, prev0)).forEach(r => { m[r.d] = Number(r.n); }); return m; };
-  const [profiles, submitted, withEmail, referred, pushDevices,
+  const [profiles, submitted, withEmail, pushDevices,
     jobs, jobsToday, jobs7, jobsPrev7, jobsUntracked,
     matchesNow, matchedNow, matchesToday, matchedToday, avgScore,
     unlockFree, unlockPaid, profUnlocked, profPaid, repeatPayers, freeUsed, free7, freePrev7,
     applications, apps24, appsPeople,
     payOk, payFailed, payPending, paidAll, paidToday, paid7, paidPrev7, payCount7, payCountPrev7,
-    affCount, affEarned, affOwed, aff7, affPrev7,
     waitP, waitJ] = await Promise.all([
     num('SELECT COUNT(*) AS n FROM profiles'),
     num("SELECT COUNT(*) AS n FROM profiles WHERE status = 'submitted'"),
     num("SELECT COUNT(*) AS n FROM profiles WHERE email IS NOT NULL AND email != ''"),
-    num('SELECT COUNT(*) AS n FROM profiles WHERE referred_by IS NOT NULL'),
     num('SELECT COUNT(*) AS n FROM push_tokens'),
     num('SELECT COUNT(*) AS n FROM jobs'),
     num('SELECT COUNT(*) AS n FROM jobs WHERE created_at >= ?', today0),
@@ -2082,36 +2113,31 @@ async function handleAdminOverview(env) {
     num("SELECT COALESCE(SUM(amount),0) AS n FROM payments WHERE status = 'success'" + real + ' AND paid_at >= ? AND paid_at < ?', prev0, wk0),
     num("SELECT COUNT(*) AS n FROM payments WHERE status = 'success'" + real + ' AND paid_at >= ?', wk0),
     num("SELECT COUNT(*) AS n FROM payments WHERE status = 'success'" + real + ' AND paid_at >= ? AND paid_at < ?', prev0, wk0),
-    num('SELECT COUNT(*) AS n FROM affiliates'),
-    num("SELECT COALESCE(SUM(net),0) AS n FROM affiliate_earnings WHERE status = 'earned'"),
-    num("SELECT COALESCE(SUM(net),0) AS n FROM affiliate_earnings WHERE status = 'earned' AND split_applied = 0"),
-    num("SELECT COALESCE(SUM(net),0) AS n FROM affiliate_earnings WHERE status = 'earned' AND created_at >= ?", wk0),
-    num("SELECT COALESCE(SUM(net),0) AS n FROM affiliate_earnings WHERE status = 'earned' AND created_at >= ? AND created_at < ?", prev0, wk0),
     num("SELECT COUNT(*) AS n FROM profiles WHERE status = 'submitted' AND embedded = 0"),
     num('SELECT COUNT(*) AS n FROM jobs WHERE embedded = 0'),
   ]);
-  const [jobsDay, appsDay, payDay, revDay, statRows, recentPay, topAff, appStatus] = await Promise.all([
+  const [jobsDay, appsDay, payDay, revDay, statRows, recentPay, appStatus] = await Promise.all([
     dayMap('SELECT ' + dayExpr('created_at') + ' AS d, COUNT(*) AS n FROM jobs WHERE created_at >= ? GROUP BY d'),
     dayMap('SELECT ' + dayExpr('applied_at') + ' AS d, COUNT(*) AS n FROM applications WHERE applied_at >= ? GROUP BY d'),
     dayMap("SELECT " + dayExpr('paid_at') + " AS d, COUNT(*) AS n FROM payments WHERE status = 'success'" + real + " AND paid_at >= ? GROUP BY d"),
     dayMap("SELECT " + dayExpr('paid_at') + " AS d, COALESCE(SUM(amount),0) AS n FROM payments WHERE status = 'success'" + real + " AND paid_at >= ? GROUP BY d"),
     rows('SELECT day, matches, matched_profiles, profiles FROM stats_daily WHERE day >= ?', nbDay(prev0)),
     rows("SELECT reference, amount, status, created_at FROM payments WHERE job_id != '__test__' ORDER BY created_at DESC LIMIT 10"),
-    rows("SELECT a.code, COUNT(e.reference) AS unlocks, COALESCE(SUM(e.net),0) AS earned, COALESCE(SUM(CASE WHEN e.split_applied = 0 THEN e.net END),0) AS owed, CASE WHEN a.split_code IS NULL THEN 0 ELSE 1 END AS auto_pay, (SELECT COUNT(*) FROM profiles p WHERE p.referred_by = a.profile_id) AS people FROM affiliates a LEFT JOIN affiliate_earnings e ON e.affiliate_id = a.profile_id AND e.status = 'earned' GROUP BY a.profile_id ORDER BY earned DESC, people DESC LIMIT 15"),
     rows("SELECT COALESCE(status, 'unknown') AS s, COUNT(*) AS n FROM applications GROUP BY s ORDER BY n DESC"),
   ]);
+  const fb = await fbStats(env, num, rows, { today0, wk0, prev0, dayExpr });
   const stat = {}; statRows.forEach(r => { stat[r.day] = r; });
   const kes = x => x == null ? null : kesOf(x);
   const div = (a, b, dp) => (a == null || !b) ? null : Math.round(a / b * Math.pow(10, dp == null ? 1 : dp)) / Math.pow(10, dp == null ? 1 : dp);
   const daily = [];
   for (let i = 13; i >= 0; i--) {
     const d = nbDay(today0 - i * DAY), s = stat[d];
-    daily.push({ day: d, jobs: jobsDay[d] || 0, apps: appsDay[d] || 0, paid: payDay[d] || 0, revenue_kes: kesOf(revDay[d] || 0), matches: s ? s.matches : null, matched_profiles: s ? s.matched_profiles : null, profiles: s ? s.profiles : null });
+    daily.push({ day: d, jobs: jobsDay[d] || 0, apps: appsDay[d] || 0, paid: payDay[d] || 0, revenue_kes: kesOf(revDay[d] || 0), matches: s ? s.matches : null, matched_profiles: s ? s.matched_profiles : null, profiles: s ? s.profiles : null, fb_events: fb.dayEvents[d] || 0, fb_users: fb.dayUsers[d] || 0, fb_new: fb.dayNew[d] || 0 });
   }
   const sum = (arr, f) => { let t = 0, seen = false; arr.forEach(x => { const v = f(x); if (v != null) { t += v; seen = true; } }); return seen ? t : null; };
   const prevD = daily.slice(0, 7), thisD = daily.slice(7);
   const growth = (a, b) => (a != null && b != null) ? Math.max(0, a - b) : null;   // new profiles = change between two daily totals, so it starts counting from the first snapshot
-  const week = (d, free, aff, p0, p1) => ({ jobs_fetched: sum(d, x => x.jobs), matches_created: sum(d, x => x.matches), applications: sum(d, x => x.apps), paid_unlocks: sum(d, x => x.paid), revenue_kes: sum(d, x => x.revenue_kes), free_unlocks: free, agent_earned_kes: kes(aff), new_profiles: growth(p1, p0) });
+  const week = (d, free, p0, p1) => ({ jobs_fetched: sum(d, x => x.jobs), matches_created: sum(d, x => x.matches), applications: sum(d, x => x.apps), paid_unlocks: sum(d, x => x.paid), revenue_kes: sum(d, x => x.revenue_kes), free_unlocks: free, new_profiles: growth(p1, p0) });
   const mo = new Date(today0 + 3 * 3600000), month0 = Date.UTC(mo.getUTCFullYear(), mo.getUTCMonth(), 1) - 3 * 3600000, year0 = Date.UTC(mo.getUTCFullYear(), 0, 1) - 3 * 3600000;
   const per = { today: today0, week: wk0, month: month0, year: year0 }, T = { money: {}, users: {} };
   const paySql = "FROM payments WHERE status = 'success'" + real + ' AND paid_at >= ?';
@@ -2123,7 +2149,7 @@ async function handleAdminOverview(env) {
   const firstStat = statRows.map(r => r.day).sort()[0] || null;
   const data = {
     ok: true, at: now, totals: T, snapshot_since: firstStat, jobs_tracked_since_note: jobsUntracked,
-    people: { profiles, submitted, with_email: withEmail, referred, push_devices: pushDevices },
+    people: { profiles, submitted, with_email: withEmail, push_devices: pushDevices },
     funnel: [['Profiles created', profiles], ['Profiles submitted', submitted], ['Have live matches', matchedNow], ['Unlocked a job', profUnlocked], ['Paid for a job', profPaid], ['Applied to a job', appsPeople]],
     jobs: { total: jobs, today: jobsToday, week: jobs7, prev_week: jobsPrev7, untracked: jobsUntracked },
     matching: { matches_now: matchesNow, profiles_with_matches: matchedNow, avg_per_matched_profile: div(matchesNow, matchedNow), avg_per_submitted_profile: div(matchesNow, submitted), matches_today: matchesToday, profiles_matched_today: matchedToday, avg_score: avgScore == null ? null : Math.round(avgScore * 100) },
@@ -2131,8 +2157,8 @@ async function handleAdminOverview(env) {
     revenue: { today_kes: kes(paidToday), week_kes: kes(paid7), prev_week_kes: kes(paidPrev7), all_kes: kes(paidAll), per_paying_profile_kes: div(kes(paidAll), profPaid, 0), paid_unlocks: unlockPaid, payments_ok: payOk, payments_failed: payFailed, payments_pending: payPending, price_kes: contributionKes(env) },
     activity: { applications, applications_24h: apps24, applicants: appsPeople, apps_per_applicant: div(applications, appsPeople), apps_by_status: appStatus.map(r => ({ status: r.s, n: r.n })) },
     daily,
-    weekly: { this: week(thisD, free7, aff7, daily[6].profiles, daily[13].profiles), prev: week(prevD, freePrev7, affPrev7, daily[0].profiles, daily[6].profiles) },
-    agents: { count: affCount, earned_kes: kes(affEarned), owed_by_hand_kes: kes(affOwed), top: topAff.map(r => ({ code: r.code, people: r.people, unlocks: r.unlocks, earned_kes: kesOf(r.earned), owed_kes: kesOf(r.owed), auto_pay: !!r.auto_pay })) },
+    weekly: { this: week(thisD, free7, daily[6].profiles, daily[13].profiles), prev: week(prevD, freePrev7, daily[0].profiles, daily[6].profiles) },
+    messenger: fb.block,
     recent_payments: recentPay.map(r => ({ ref: String(r.reference || '').slice(-8), kes: kesOf(r.amount), status: r.status, at: r.created_at })),
     system: { profiles_waiting_to_embed: waitP, jobs_waiting_to_embed: waitJ, paystack: !key ? 'NOT SET' : /^sk_live_/.test(key) ? 'live' : /^sk_test_/.test(key) ? 'TEST' : 'check key', pay_debug: env.PAY_DEBUG === '1' },
   };
@@ -2209,6 +2235,14 @@ button.pr{background:var(--or);border-color:var(--or);color:#fff}
 .lc button{width:100%;height:50px;font-size:15px}#err{color:var(--rd);font-size:13px;margin-top:12px;min-height:18px}
 .seg{display:inline-flex;background:var(--p2);border:1px solid var(--ln);border-radius:11px;padding:3px;gap:2px}.seg button{height:32px;border:0;background:none;border-radius:8px;color:var(--mu);padding:0 14px;box-shadow:none}.seg button.on{background:var(--pane);color:var(--ink);box-shadow:0 1px 3px rgba(0,0,0,.18)}
 .tr{display:flex;justify-content:space-between;padding:10px 0;border-bottom:1px solid var(--ln);color:var(--mu)}.tr:last-child{border:0;padding-bottom:0}.tr.on{color:var(--ink);font-weight:650}.tr.on span:last-child{color:var(--or)}
+/* bigger figures: the numbers are what the dashboard is for */
+.v{font-size:clamp(34px,3.4vw,48px);font-weight:700;letter-spacing:-.04em;overflow-wrap:anywhere}.v.xl{font-size:clamp(42px,4.4vw,60px)}
+.k{min-height:152px}.k .s{font-size:13px}
+.row b{font-size:19px}.hl span:last-child{font-size:17px}
+.fr{grid-template-columns:128px 1fr 78px 52px}.fr b{font-size:17px}
+.dm b{font-size:26px}.rg .dm b{font-size:22px}
+.tb td{font-size:15px}.tb td b{font-weight:700}
+@media(max-width:560px){.v{font-size:32px}.v.xl{font-size:40px}.row b{font-size:17px}.fr{grid-template-columns:92px 1fr 60px 40px}.fr b{font-size:15px}.dm b{font-size:22px}}
 @media(prefers-reduced-motion:reduce){*{transition:none!important}}
 </style></head>
 <body>
@@ -2223,8 +2257,8 @@ button.pr{background:var(--or);border-color:var(--or);color:#fff}
   var key = "", timer = null, D = null, TAB = "overview", CH = {};
   var PER = "today";
   var OR = "#FF5500", BL = "#3b7bff", GR = "#22c55e", AM = "#f5b942", RD = "#ef4444", PL = ["#FF5500", "#3b7bff", "#22c55e", "#f5b942", "#a78bfa", "#8a8f99"];
-  var IC = { overview: '<rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/>', matching: '<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="4.5"/><circle cx="12" cy="12" r=".8"/>', money: '<rect x="3" y="6" width="18" height="14" rx="2.5"/><path d="M3 10h18M7 15h3"/>', agents: '<circle cx="9" cy="8" r="3.5"/><path d="M2.5 20c.6-3.6 3.2-5.5 6.5-5.5s5.9 1.9 6.5 5.5M16 4.7a3.5 3.5 0 0 1 0 6.6M18 14.8c2 .7 3.2 2.4 3.5 5.2"/>', weekly: '<path d="M5 20v-8M12 20V5M19 20v-5"/>', system: '<path d="M3 12h4l3-8 4 16 3-8h4"/>' };
-  var TABS = [["overview", "Overview", "Today at a glance"], ["matching", "Matching", "Jobs, matches and unlocks"], ["money", "Money", "Revenue and payments"], ["agents", "Agents", "Referral partners and payouts"], ["weekly", "Weekly report", "This week against last week"], ["system", "System", "Health and backlog"]];
+  var IC = { overview: '<rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/>', matching: '<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="4.5"/><circle cx="12" cy="12" r=".8"/>', money: '<rect x="3" y="6" width="18" height="14" rx="2.5"/><path d="M3 10h18M7 15h3"/>', messenger: '<path d="M21 12a8 8 0 0 1-11.6 7.1L4 20l1-4.6A8 8 0 1 1 21 12z"/><path d="M8.5 12h.01M12 12h.01M15.5 12h.01"/>', weekly: '<path d="M5 20v-8M12 20V5M19 20v-5"/>', system: '<path d="M3 12h4l3-8 4 16 3-8h4"/>' };
+  var TABS = [["overview", "Overview", "Today at a glance"], ["messenger", "Messenger", "Chatbot users and activity"], ["matching", "Matching", "Jobs, matches and unlocks"], ["money", "Money", "Revenue and payments"], ["weekly", "Weekly report", "This week against last week"], ["system", "System", "Health and backlog"]];
   function $(id) { return document.getElementById(id); }
   function esc(s) { return String(s == null ? "" : s).replace(/[&<>"]/g, function (c) { return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]; }); }
   function kes(n) { return n == null ? "-" : "KSh " + Number(n).toLocaleString("en-KE", { maximumFractionDigits: 2 }); }
@@ -2270,6 +2304,10 @@ button.pr{background:var(--or);border-color:var(--or);color:#fff}
     var w = d.weekly;
     return '<div class="hero"><div class="c"><div class="hd"><div><div class="l">Revenue, last 14 days</div><div class="v xl">' + kes(tot(series("revenue_kes"))) + '</div></div><div style="text-align:right">' + chip(w.this.revenue_kes, w.prev.revenue_kes) + '<div class="s">vs previous 7 days</div></div></div>' + chart("rev", series("revenue_kes"), kes, "area", OR) + '</div><div class="c">' + side + "</div></div>";
   }
+  function dau(d) {
+    var u = series("fb_users").map(function (x) { return x.n || 0; }), l7 = u.slice(-7), sum7 = l7.reduce(function (a, b) { return a + b; }, 0), avg = sum7 / 7, mau = d.messenger.active_30;
+    return { today: u[u.length - 1], yest: u[u.length - 2], avg7: Math.round(avg * 10) / 10, peak: Math.max.apply(null, u), stick: mau ? Math.round(avg / mau * 100) : null };
+  }
   function line(l, v) { return '<div class="row"><span class="l">' + l + "</span><b>" + v + "</b></div>"; }
   var PERIODS = [["today", "Today"], ["week", "Last 7 days"], ["month", "This month"], ["year", "This year"]];
   function totals(d) {
@@ -2284,6 +2322,8 @@ button.pr{background:var(--or);border-color:var(--or);color:#fff}
       var h = totals(d) + revHero(d, '<div class="l" style="margin-bottom:4px">Today</div>' + line("Earned", kes(r.today_kes)) + line("Jobs fetched", num(d.jobs.today)) + line("Profiles matched", num(m.profiles_matched_today)) + line("Applications, 24 h", num(a.applications_24h)));
       h += '<div class="g4">' + kpi("Profiles", num(p.profiles), num(p.submitted) + " submitted", series("profiles"), BL) + kpi("Applications", num(a.applications), num(a.applicants) + " applicants", series("apps"), OR) + kpi("Paid unlocks", num(r.paid_unlocks), (d.unlocks.paid_rate_pct == null ? "-" : d.unlocks.paid_rate_pct + "%") + " of submitted", series("paid"), GR) + kpi("Jobs in database", num(d.jobs.total), num(d.jobs.week) + " fetched this week", series("jobs"), AM) + "</div>";
       h += '<div class="g2">' + card("Journey from sign-up to paying", funnel(d.funnel)) + card("Payment outcomes", donut(payParts(r), pct(r.payments_ok, r.payments_ok + r.payments_failed + r.payments_pending), "success rate")) + "</div>";
+      var du = dau(d);
+      h += '<div class="g2">' + card("Chatbot daily active users", chart("dau", series("fb_users"), num, "area", GR)) + card("Daily active users", line("Today", num(du.today)) + line("Yesterday", num(du.yest)) + line("Average, last 7 days", num(du.avg7)) + line("Best day, last 14 days", num(du.peak)) + line("Active in 30 days", num(d.messenger.active_30)) + line("Daily / monthly active", du.stick == null ? "-" : du.stick + "%")) + "</div>";
       h += '<div class="g2">' + card("Jobs fetched per day", chart("jb", series("jobs"), num, "bar", AM)) + card("Applications per day", chart("ap", series("apps"), num, "bar", OR)) + "</div>";
       return h;
     },
@@ -2301,15 +2341,24 @@ button.pr{background:var(--or);border-color:var(--or);color:#fff}
       h += '<div class="c sc"><div class="l" style="margin-bottom:14px">Latest payments</div><table class="tb"><tr><th>When</th><th>Reference</th><th class="r">Amount</th><th>Status</th></tr>' + (d.recent_payments.length ? d.recent_payments.map(function (x) { var c = x.status === "success" ? "ok" : x.status === "failed" ? "no" : "wt"; return "<tr><td>" + ago(x.at) + "</td><td>&hellip;" + esc(x.ref) + '</td><td class="r">' + kes(x.kes) + '</td><td class="' + c + '"><b>' + esc(x.status) + "</b></td></tr>"; }).join("") : '<tr><td colspan="4" class="s">No payments yet.</td></tr>') + "</table></div>";
       return h;
     },
-    agents: function (d) {
-      var g = d.agents, mx = Math.max.apply(null, g.top.map(function (x) { return x.earned_kes; }).concat([1])), auto = g.top.filter(function (x) { return x.auto_pay; }).length;
-      var h = '<div class="g4">' + kpi("Agents", num(g.count)) + kpi("People referred", num(d.people.referred)) + kpi("Earned by agents", kes(g.earned_kes)) + kpi("Owed by hand", '<span class="' + (g.owed_by_hand_kes > 0 ? "wt" : "") + '">' + kes(g.owed_by_hand_kes) + "</span>", "not paid to M-Pesa automatically") + "</div>";
-      h += '<div class="hero"><div class="c sc"><div class="l" style="margin-bottom:14px">Leaderboard</div><table class="tb"><tr><th>Agent</th><th class="r">People</th><th class="r">Applied</th><th style="min-width:150px">Earned</th><th class="r">Owed</th><th>Payout</th></tr>' + (g.top.length ? g.top.map(function (x) { return "<tr><td><b>" + esc(x.code) + '</b></td><td class="r">' + num(x.people) + '</td><td class="r">' + num(x.unlocks) + "</td><td>" + kes(x.earned_kes) + '<div class="mb"><div style="width:' + Math.round(x.earned_kes / mx * 100) + '%"></div></div></td><td class="r">' + (x.owed_kes > 0 ? '<span class="wt">' + kes(x.owed_kes) + "</span>" : "-") + "</td><td>" + (x.auto_pay ? '<span class="pill ok">Paystack</span>' : '<span class="pill wt">By hand</span>') + "</td></tr>"; }).join("") : '<tr><td colspan="6" class="s">No agents yet.</td></tr>') + "</table></div>" + card("Payout method (top 15)", donut([{ l: "Paystack settlement", v: auto, c: GR }, { l: "By hand", v: g.top.length - auto, c: AM }], num(auto) + "/" + num(g.top.length), "on Paystack")) + "</div>";
-      return h;
+    messenger: function (d) {
+      var m = d.messenger;
+      var K = { new_user: "New user", get_started: "Pressed Get Started", opportunities: "Opened My Opportunities", insights: "Opened My Insights", profile_view: "Viewed career profile", faqs: "Opened FAQs", edit_open: "Opened Edit Profile", edit_section: "Chose a section to edit", edit_answer: "Answered an edit question", profile_edited: "Saved a profile edit", onboarding_answer: "Answered a profile question", onboarding_done: "Finished profile questions", submit_tap: "Tapped Submit Profile", profile_submitted: "Profile submitted", review_reply: "Typed during review", job_open: "Opened a job", apply_tap: "Tapped Apply", cv_sent: "CV and cover letter sent", docs_failed: "CV preparation failed", apply_link: "Opened employer link", applied_done: "Marked application complete", pay_tap: "Tapped Pay Contribution", pay_phone: "Sent M-PESA number", pay_prompt: "M-PESA prompt sent", pay_prompt_failed: "M-PESA prompt failed", pay_success: "Payment successful", pay_failed: "Payment failed", question: "Asked the AI a question", greeting: "Said hello", job_nav: "Job navigation", attachment: "Sent a file or sticker", other: "Other", matches_shown: "Matches sent", morning_sent: "Morning message sent" };
+      var bad = { docs_failed: 1, pay_prompt_failed: 1, pay_failed: 1 }, good = { pay_success: 1, profile_submitted: 1, cv_sent: 1, new_user: 1 };
+      function nm(k) { return K[k] || k; }
+      var mx = Math.max.apply(null, m.usage.map(function (x) { return x.n; }).concat([1]));
+      var h = '<div class="g4">' + kpi("Active today", num(m.active_today), num(m.events_today) + " actions", series("fb_users"), BL) + kpi("Active, 7 days", num(m.active_7), num(m.active_30) + " in 30 days") + kpi("Chatbot users", num(m.users), num(m.new_today) + " new today, " + num(m.new_7) + " this week", series("fb_new"), GR) + kpi("AI questions, 7 days", num(m.questions_7), num(m.events_7) + " actions in total", series("fb_events"), OR) + "</div>";
+      h += '<div class="g2">' + card("Journey in the chatbot", funnel(m.funnel)) + card("What people used, last 7 days", '<table class="tb"><tr><th>Action</th><th class="r">Times</th><th class="r">People</th><th style="min-width:110px"></th></tr>' + (m.usage.length ? m.usage.slice(0, 14).map(function (x) { return "<tr><td>" + esc(nm(x.kind)) + '</td><td class="r">' + num(x.n) + '</td><td class="r">' + num(x.people) + '</td><td><div class="mb"><div style="width:' + Math.round(x.n / mx * 100) + '%"></div></div></td></tr>'; }).join("") : '<tr><td colspan="4" class="s">No activity recorded yet.</td></tr>') + "</table>") + "</div>";
+      h += '<div class="g2">' + card("Actions per day", chart("fbe", series("fb_events"), num, "bar", BL)) + card("Active people per day", chart("fbu", series("fb_users"), num, "area", GR)) + "</div>";
+      var du = dau(d), days = d.daily.slice().reverse(), mxu = Math.max.apply(null, days.map(function (x) { return x.fb_users || 0; }).concat([1]));
+      h += '<div class="c sc" style="margin-bottom:16px"><div class="l" style="margin-bottom:6px">Daily active users</div><div class="s" style="margin:0 0 14px">Average ' + num(du.avg7) + ' a day over the last 7 days &middot; best day ' + num(du.peak) + ' &middot; ' + (du.stick == null ? "-" : du.stick + "%") + ' of the month\'s active people come back on an average day</div><table class="tb"><tr><th>Day</th><th class="r">Active people</th><th class="r">New people</th><th class="r">Actions</th><th style="min-width:120px"></th></tr>' + days.map(function (x) { return "<tr><td>" + esc(x.day) + '</td><td class="r"><b>' + num(x.fb_users) + '</b></td><td class="r">' + num(x.fb_new) + '</td><td class="r">' + num(x.fb_events) + '</td><td><div class="mb"><div style="width:' + Math.round((x.fb_users || 0) / mxu * 100) + '%"></div></div></td></tr>'; }).join("") + "</table></div>";
+      h += '<div class="c sc" style="margin-bottom:16px"><div class="l" style="margin-bottom:14px">Live activity</div><table class="tb"><tr><th>When</th><th>Person</th><th>Action</th><th>Detail</th></tr>' + (m.recent.length ? m.recent.map(function (x) { var c = bad[x.kind] ? "no" : good[x.kind] ? "ok" : ""; return "<tr><td>" + ago(x.at) + "</td><td>" + esc(x.who) + '</td><td class="' + c + '"><b>' + esc(nm(x.kind)) + "</b></td><td>" + esc(x.detail || "") + "</td></tr>"; }).join("") : '<tr><td colspan="4" class="s">Nothing yet. Activity appears here as people use the chatbot.</td></tr>') + "</table></div>";
+      h += '<div class="c sc"><div class="l" style="margin-bottom:14px">Latest questions asked to the AI</div><table class="tb"><tr><th>When</th><th>Person</th><th>Question</th></tr>' + (m.questions.length ? m.questions.map(function (x) { return "<tr><td>" + ago(x.at) + "</td><td>" + esc(x.who) + "</td><td>" + esc(x.detail || "") + "</td></tr>"; }).join("") : '<tr><td colspan="3" class="s">No questions yet.</td></tr>') + "</table></div>";
+      return h + '<div class="note">Chatbot activity is recorded from ' + (m.since ? esc(new Date(m.since).toLocaleDateString("en-KE", { day: "numeric", month: "short", year: "numeric" })) : "the first message after this update") + ", so earlier use is not counted here. Profile answers (phone, name and so on) are never stored in the log, and entries are kept for 90 days. Morning messages, matches sent and payment results are system actions and are not counted as people being active.</div>";
     },
     weekly: function (d) {
       var t = d.weekly.this, p = d.weekly.prev;
-      var R = [["New profiles", "new_profiles", num], ["Jobs fetched", "jobs_fetched", num], ["Matches created", "matches_created", num], ["Free unlocks", "free_unlocks", num], ["Paid unlocks", "paid_unlocks", num], ["Applications", "applications", num], ["Revenue", "revenue_kes", kes], ["Agent earnings", "agent_earned_kes", kes]];
+      var R = [["New profiles", "new_profiles", num], ["Jobs fetched", "jobs_fetched", num], ["Matches created", "matches_created", num], ["Free unlocks", "free_unlocks", num], ["Paid unlocks", "paid_unlocks", num], ["Applications", "applications", num], ["Revenue", "revenue_kes", kes]];
       var h = '<div class="c sc"><table class="tb"><tr><th>Metric</th><th class="r">Last 7 days</th><th class="r">Week before</th><th class="r">Change</th><th>Comparison</th></tr>' + R.map(function (x) { var a = t[x[1]], b = p[x[1]], m = Math.max(a || 0, b || 0, 1); return "<tr><td>" + x[0] + '</td><td class="r"><b>' + x[2](a) + '</b></td><td class="r">' + x[2](b) + '</td><td class="r">' + (chip(a, b) || "-") + '</td><td><div class="cmp"><div style="width:' + Math.round((a || 0) / m * 100) + '%;background:' + OR + '"></div><div style="width:' + Math.round((b || 0) / m * 100) + '%;background:var(--tp)"></div></div></td></tr>'; }).join("") + "</table></div>";
       return h + '<p style="margin:16px 0"><button id="cp" class="pr">Copy report for WhatsApp</button></p><div class="note">Last 7 days means today and the 6 days before it, in Nairobi time. Jobs fetched, matches and new profiles count only from when tracking began' + (d.snapshot_since ? " (" + esc(d.snapshot_since) + ")" : "") + ". A dash means there is no data yet.</div>";
     },
@@ -2323,12 +2372,12 @@ button.pr{background:var(--or);border-color:var(--or);color:#fff}
   function reportText(d) {
     var t = d.weekly.this, p = d.weekly.prev;
     function ln(l, k, f) { var a = t[k], b = p[k]; return "- " + l + ": " + (a == null ? "-" : f(a)) + (b == null ? "" : " (before: " + f(b) + ")"); }
-    return ["*Chania AI weekly report*", "Last 7 days to " + d.daily[13].day, "", ln("New profiles", "new_profiles", num), ln("Jobs fetched", "jobs_fetched", num), ln("Matches created", "matches_created", num), ln("Free unlocks", "free_unlocks", num), ln("Paid unlocks", "paid_unlocks", num), ln("Applications", "applications", num), ln("Revenue", "revenue_kes", kes), ln("Agent earnings", "agent_earned_kes", kes), "", "Totals: " + num(d.people.profiles) + " profiles, " + num(d.agents.count) + " agents, " + num(d.jobs.total) + " jobs.", "Avg matches per profile: " + num(d.matching.avg_per_matched_profile) + ". Avg unlocks per profile: " + num(d.unlocks.avg_per_profile) + "."].join("\n");
+    return ["*Chania AI weekly report*", "Last 7 days to " + d.daily[13].day, "", ln("New profiles", "new_profiles", num), ln("Jobs fetched", "jobs_fetched", num), ln("Matches created", "matches_created", num), ln("Free unlocks", "free_unlocks", num), ln("Paid unlocks", "paid_unlocks", num), ln("Applications", "applications", num), ln("Revenue", "revenue_kes", kes), "- Chatbot daily active users (avg): " + num(dau(d).avg7), "", "Totals: " + num(d.people.profiles) + " profiles, " + num(d.messenger.users) + " chatbot users, " + num(d.jobs.total) + " jobs.", "Avg matches per profile: " + num(d.matching.avg_per_matched_profile) + ". Avg unlocks per profile: " + num(d.unlocks.avg_per_profile) + "."].join("\n");
   }
   function show() {
     var cur = TABS.filter(function (t) { return t[0] === TAB; })[0], s = D.system, pc = s.paystack === "live" ? "" : s.paystack === "TEST" ? "w" : "b";
     $("tabs").innerHTML = TABS.map(function (t) { return '<a data-t="' + t[0] + '" class="' + (t[0] === TAB ? "on" : "") + '"><svg viewBox="0 0 24 24">' + IC[t[0]] + "</svg>" + t[1] + "</a>"; }).join("");
-    $("ftr").innerHTML = '<span><i class="dt ' + pc + '"></i>Paystack ' + esc(s.paystack) + "</span><span>" + num(D.people.profiles) + " profiles &middot; " + num(D.agents.count) + " agents</span>";
+    $("ftr").innerHTML = '<span><i class="dt ' + pc + '"></i>Paystack ' + esc(s.paystack) + "</span><span>" + num(D.people.profiles) + " profiles &middot; " + num(D.messenger.users) + " chatbot users</span>";
     $("ttl").textContent = cur[1]; $("sub").textContent = cur[2]; CH = {};
     $("main").innerHTML = VIEWS[TAB](D);
     var cp = $("cp"); if (cp) cp.onclick = function () { var txt = reportText(D); (navigator.clipboard && navigator.clipboard.writeText ? navigator.clipboard.writeText(txt) : Promise.reject()).then(function () { cp.textContent = "Copied"; }, function () { window.prompt("Copy this report:", txt); }); };
@@ -2512,6 +2561,56 @@ const FB_PJ = [
   { k: 'pj_more', q: 'Do you have any other past job?', yn: 1, more: 1 },
 ];
 
+/* ---------- Messenger activity log: one row per thing a person does in the chatbot (and per key outcome), for the admin dashboard.
+   Only the kind of action is stored, never profile answers (phone, name and so on). Questions asked to the AI keep their first 120 characters. Rows are pruned after 90 days. ---------- */
+let fbEventsReady = false;
+async function ensureFbEvents(env) {
+  if (fbEventsReady) return;
+  await env.DB.batch([
+    env.DB.prepare('CREATE TABLE IF NOT EXISTS fb_events (id INTEGER PRIMARY KEY AUTOINCREMENT, psid TEXT NOT NULL, kind TEXT NOT NULL, detail TEXT, at INTEGER NOT NULL)'),
+    env.DB.prepare('CREATE INDEX IF NOT EXISTS fb_events_at ON fb_events(at)'),
+    env.DB.prepare('CREATE INDEX IF NOT EXISTS fb_events_psid ON fb_events(psid, at)'),
+    env.DB.prepare('CREATE INDEX IF NOT EXISTS fb_events_kind ON fb_events(kind, at)'),
+    env.DB.prepare('CREATE TABLE IF NOT EXISTS fb_seen (psid TEXT PRIMARY KEY, at INTEGER NOT NULL)'),
+  ]);
+  fbEventsReady = true;
+}
+async function fbLog(env, psid, kind, detail) {   // never throws: tracking must not break the chat
+  try {
+    await ensureFbEvents(env);
+    await env.DB.prepare('INSERT INTO fb_events (psid, kind, detail, at) VALUES (?, ?, ?, ?)').bind(String(psid), kind, detail == null || detail === '' ? null : String(detail).slice(0, 160), Date.now()).run();
+  } catch (e) { console.log('fb log failed', String((e && e.message) || e)); }
+}
+const FB_SYSTEM_KINDS = "('morning_sent','matches_shown','pay_success','pay_failed')";   // sent by the bot or a webhook, not something the person did: left out of "active people"
+// Turns an incoming message or button tap into one named action
+function fbClassify(st, text, payload) {
+  const flow = st && st.flow, field = st && st.Q && st.Q[st.qi] ? st.Q[st.qi].k : '';
+  if (payload && payload.startsWith('ANS:')) { payload = null; }   // a quick-reply tap is an answer: classified by where the person is in a flow
+  if (payload) {
+    const map = { FIND_OPPS: 'opportunities', INSIGHTS: 'insights', MY_PROFILE: 'profile_view', FAQS: 'faqs', EDIT_MENU: 'edit_open', EDIT_PROFILE: 'edit_open', SUBMIT_PROFILE: 'submit_tap', PAY_DAY: 'pay_tap', GET_STARTED: 'get_started', JOB_LAST: 'job_nav' };
+    if (map[payload]) return [map[payload], ''];
+    if (payload.startsWith('EDIT_SEC:')) { const sec = FB_EDIT_SECTIONS[parseInt(payload.slice(9), 10) - 1]; return ['edit_section', sec ? sec.t : '']; }
+    if (payload.startsWith('JOB:')) return ['job_open', payload.slice(4)];
+    if (payload.startsWith('APPLY:')) return ['apply_tap', payload.slice(6)];
+    if (payload.startsWith('APPLIED:')) return ['applied_done', payload.slice(8)];
+    if (payload.startsWith('LINK:')) return ['apply_link', payload.slice(5)];
+    if (payload.startsWith('JOB_NONE:')) return ['job_nav', 'not found'];
+    return ['other', payload.slice(0, 40)];
+  }
+  if (!text) return ['attachment', ''];
+  if (flow === 'onboarding') return ['onboarding_answer', field];
+  if (flow === 'edit') return ['edit_answer', field];
+  if (flow === 'payphone') return ['pay_phone', ''];
+  if (flow === 'review') return ['review_reply', ''];
+  const t = text.trim().toLowerCase().replace(/[^a-z ]/g, '').trim();
+  if (/^(my )?opportunit(y|ies)$|^(find )?(me )?(jobs|opportunities)$/.test(t)) return ['opportunities', 'typed'];
+  if (/^(my )?(daily )?insights?$/.test(t)) return ['insights', 'typed'];
+  if (/^(my )?(career )?profile$/.test(t)) return ['profile_view', 'typed'];
+  if (/^faqs?$/.test(t)) return ['faqs', 'typed'];
+  if (FB_GREETING.test(text.trim())) return ['greeting', ''];
+  return ['question', text.trim().slice(0, 120)];
+}
+
 async function fbStateGet(env, psid) {
   await env.DB.prepare('CREATE TABLE IF NOT EXISTS fb_state (psid TEXT PRIMARY KEY, st TEXT, at INTEGER)').run();
   const r = await env.DB.prepare('SELECT st FROM fb_state WHERE psid = ?').bind(psid).first();
@@ -2576,6 +2675,7 @@ async function fbAnswer(env, ctx, psid, text, st) {
   await saveProfile(env, ctx, { deviceId: fbDev(psid), status: 'draft', profile: st.profile });
   const n = fbNext(st);
   if (n) { const pre = FB_WARM[st.wi++ % FB_WARM.length]; await fbStateSet(env, psid, st); return fbAsk(env, psid, n, pre); }
+  await fbLog(env, psid, 'onboarding_done');
   st.flow = 'review';
   st.profile.headline = st.profile.headline || st.profile.job_title || st.profile.course || '';
   await fbStateSet(env, psid, st);
@@ -2605,6 +2705,7 @@ function fbSummary(p) {
 async function fbSubmit(env, ctx, psid, st) {
   if (!st || !st.profile) return fbWelcome(env, psid);
   await saveProfile(env, ctx, { deviceId: fbDev(psid), status: 'submitted', profile: st.profile });
+  await fbLog(env, psid, 'profile_submitted');
   await fbStateClear(env, psid);
   await fbButtons(env, psid, 'Confirmed 🎉\n\nYou have successfully created your career profile! I am now hunting opportunities for you 24/7, and I will message you every morning whenever I find matches. Enjoy your first 2 days free 🎁\n\nUntil then, enjoy a nice time.\n\nChania AI 😊', [pbtn('My Opportunities', 'FIND_OPPS')]);
   // New users do not wait for 4 am: matching takes a few seconds after submitting, so check a few times and send what is found.
@@ -2727,9 +2828,11 @@ async function fbPayDay(env, ctx, psid, phoneIn) {
   console.log('fb pay: Paystack charge reply', ref, 'ok=' + ch.ok, 'status=' + st, 'message=' + ch.message);
   if (!ch.ok || st === 'failed') {
     await env.DB.prepare("UPDATE payments SET status = 'failed', fb_told = 1 WHERE reference = ?").bind(ref).run();
+    await fbLog(env, psid, 'pay_prompt_failed');
     return fbButtons(env, psid, 'We could not send the M-PESA prompt to ' + phone.replace('+254', '0') + '. Please check that the number is a Safaricom line and try again 🙏', [pbtn('Pay Contribution', 'PAY_DAY')]);
   }
   if (st === 'success') return fbDayPaid(env, ctx, ref, await settlePayment(env, ref));
+  await fbLog(env, psid, 'pay_prompt', 'KSh ' + kes);
   await fbText(env, psid, `An M-PESA prompt for KSH ${kes} has been sent to ${phone.replace('+254', '0')} 📱\n\nPlease enter your M-PESA PIN to complete the payment.`);
   if (ctx) ctx.waitUntil((async () => {   // the Paystack webhook normally confirms; this short check covers a slow or missing webhook
     for (let i = 0; i < 5; i++) {
@@ -2748,6 +2851,7 @@ async function fbDayPaid(env, ctx, ref, outcome) {
   const claim = await env.DB.prepare('UPDATE payments SET fb_told = 1 WHERE reference = ? AND fb_told IS NULL').bind(ref).run();
   if (!claim.meta || !claim.meta.changes) return;   // already told
   const psid = String(row.device_id).slice(3);
+  await fbLog(env, psid, outcome === 'success' ? 'pay_success' : 'pay_failed');
   if (outcome !== 'success') return fbButtons(env, psid, 'The payment was not completed 😔 Choose Pay Contribution to try again.', [pbtn('Pay Contribution', 'PAY_DAY')]);
   const d = await fbMatches(env, ctx, psid);
   if (!d || !(d.matches || []).length) return fbText(env, psid, 'Thank you 😊 Your contribution has been received. Your opportunities will appear here as soon as they are ready.\n\nChania AI');
@@ -2768,7 +2872,7 @@ async function fbSendMorning(env, psid, message) {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ recipient: { id: psid }, messaging_type: 'RESPONSE', message }),
     });
-    if (res.ok) return { ok: true };
+    if (res.ok) { await fbLog(env, psid, 'morning_sent'); return { ok: true }; }
     const txt = await res.text(); let code = 0;
     try { code = Number(((JSON.parse(txt) || {}).error || {}).code) || 0; } catch (e) { /* not JSON */ }
     console.error('fb morning send failed', res.status, txt.slice(0, 200));
@@ -2857,6 +2961,7 @@ async function fbShowMatches(env, psid, d) {
   const list = (d.matches || []).slice(0, 10);
   if (!list.length) return fbText(env, psid, "Thank you for checking in 😊 I haven't found a new opportunity that matches your profile today, but please don't lose hope. New opportunities are posted every day, and I'm hunting them for you. I'll notify you as soon as I find one. Your opportunity is on its way!\n\nChania AI");
   await fbStateSet(env, 'car:' + psid, { at: Date.now() });
+  await fbLog(env, psid, 'matches_shown', list.length);
   await markShown(env, fbDev(psid), list.filter(m => !m.open_entry).map(m => m.id)).catch(() => {});   // shown today: the rest carry over to tomorrow
   const codes = {}, order = [];   // job numbers from 8 (8-17 for the 10 shown a day), kept per person: typing one opens that job from anywhere in the chat
   const lines = list.map((m, i) => {
@@ -3321,12 +3426,13 @@ async function fbApply(env, ctx, psid, jobId) {
   await fbText(env, psid, `Great 😊, I am preparing your CV and cover letter for ${m.title}. This takes a few seconds.`);
   let docs = null;
   try { const r = await fbOwn(env, '/generate-docs', 'POST', { deviceId: fbDev(psid), jobId: String(m.id) }); if (r.ok) docs = (await r.json()).docs; } catch (e) { console.error('messenger generate-docs failed', String((e && e.message) || e)); }
-  if (!docs) return fbText(env, psid, 'I could not prepare your documents right now. Please try Apply Job again in a moment 🙏');
+  if (!docs) { await fbLog(env, psid, 'docs_failed', m.id); return fbText(env, psid, 'I could not prepare your documents right now. Please try Apply Job again in a moment 🙏'); }
   await fbOwn(env, '/apply', 'POST', { deviceId: fbDev(psid), jobId: String(m.id), status: 'pending' }).catch(() => {});
   const cvName = fbDocName(m, 'cv'), coverName = fbDocName(m, 'cover'), c = docs.cover || {};
   const pal = fbPalette(), lay = Math.floor((docs.at || Date.now()) / 1000) % FB_LAYOUTS;   // one of 8 layouts and one colour family for the pair; the layout stays the same while the saved docs do
   await fbSendFile(env, psid, fbCvPdf(docs, pal, lay), cvName);
   await fbSendFile(env, psid, fbCoverPdf(docs, pal, lay), coverName);
+  await fbLog(env, psid, 'cv_sent', m.title);
   if (m.apply_url) {
     // jobs with an apply link: the PWA shows this "ready to complete" preview and sends the person to the employer's portal
     return fbButtons(env, psid, `${fbBold('You are now ready to complete the application.')}\n\nWhen you reply with the number below you will be redirected to the employer's portal and complete the application.\n\nWe wish you success. Good luck! 👊`,
@@ -3409,6 +3515,7 @@ const fbReviewButtons = (env, psid, text, p) => fbButtons(env, psid, `${text}\n\
 async function fbEditFinish(env, ctx, psid, st) {
   const p = st.profile;
   p.headline = p.job_title || p.course || p.headline || '';
+  await fbLog(env, psid, 'profile_edited', st.review ? 'draft' : (st.changed ? 'changed' : 'unchanged'));
   if (st.review) {   // first-time review: save as the draft and go back to Submit Profile
     await saveProfile(env, ctx, { deviceId: fbDev(psid), status: 'draft', profile: p });
     await fbStateSet(env, psid, { flow: 'review', Q: [], qi: 0, pjCur: {}, wi: 0, profile: p });
@@ -3552,8 +3659,10 @@ async function fbHandleEvent(env, ctx, ev) {
   if (st && st.flow === 'edit' && Date.now() - (st.at || 0) > FB_EDIT_IDLE_MS) {   // an old, abandoned edit: dropped, and a first-time review goes back to how it was
     if (st.review) { st = fbReviewOf(st); await fbStateSet(env, psid, st); } else { await fbStateClear(env, psid); st = null; }
   }
-  await env.DB.prepare('CREATE TABLE IF NOT EXISTS fb_seen (psid TEXT PRIMARY KEY, at INTEGER NOT NULL)').run();
+  await ensureFbEvents(env);
+  const wasSeen = await env.DB.prepare('SELECT 1 AS x FROM fb_seen WHERE psid = ?').bind(psid).first();
   await env.DB.prepare('INSERT OR REPLACE INTO fb_seen (psid, at) VALUES (?, ?)').bind(psid, Date.now()).run();   // opens Messenger's 24-hour window for the morning message
+  if (!wasSeen) await fbLog(env, psid, 'new_user');
   if (!payload && text && /^\d{1,2}$/.test(text.trim()) && !(st && (st.flow === 'onboarding' || st.flow === 'payphone' || st.flow === 'edit'))) {   // a typed number: a job number, 00 for the next job, or a choice from the last menu (profile answers keep priority)
     const p = await fbNumberPayload(env, psid, text.trim());
     if (p) { payload = p; text = null; }
@@ -3561,6 +3670,7 @@ async function fbHandleEvent(env, ctx, ev) {
   if (st && st.flow === 'edit' && payload && /^(FIND_OPPS|INSIGHTS|MY_PROFILE|FAQS|EDIT_|SUBMIT_PROFILE|PAY_DAY|JOB:|APPLY:)/.test(payload)) {   // a menu choice leaves the edit; nothing was saved
     if (st.review) { st = fbReviewOf(st); await fbStateSet(env, psid, st); } else { await fbStateClear(env, psid); st = null; }
   }
+  { const [kind, detail] = fbClassify(st, text, payload); await fbLog(env, psid, kind, detail); }   // every message or tap is recorded for the admin dashboard
   if (payload === 'EDIT_MENU') return fbEditMenu(env, ctx, psid, st);
   if (payload && payload.startsWith('EDIT_SEC:')) return fbEditSection(env, ctx, psid, parseInt(payload.slice(9), 10), st);
   if (payload === 'FIND_OPPS') return fbFindOpps(env, ctx, psid, st);
@@ -3653,9 +3763,9 @@ const worker = {
       if (url.pathname === '/affiliate/join' && req.method === 'POST') return handleAffiliateJoin(req, env);
       if (url.pathname === '/affiliate/dashboard' && req.method === 'POST') return handleAffiliateDashboard(req, env);
       if (url.pathname === '/referral/claim' && req.method === 'POST') return handleReferralClaim(req, env);
-      if ((url.pathname === '/admin/affiliates' || url.pathname === '/admin/affiliate-banks') && req.method === 'GET') {
+      if (url.pathname === '/admin/affiliate-banks' && req.method === 'GET') {
         if (!env.ADMIN_SECRET || url.searchParams.get('key') !== env.ADMIN_SECRET) return json(env, { error: 'unauthorized' }, 401);
-        return url.pathname === '/admin/affiliates' ? handleAdminAffiliates(env) : handleAdminAffiliateBanks(env);
+        return handleAdminAffiliateBanks(env);
       }
 
       if (url.pathname === '/profile' && req.method === 'POST') {
