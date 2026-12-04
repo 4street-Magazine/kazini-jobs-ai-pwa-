@@ -2630,7 +2630,7 @@ async function fbButtons(env, psid, text, buttons, more) {
   list.forEach((b, i) => { map[String(i + 1)] = b.payload; });
   await fbStateSet(env, 'menu:' + psid, { map, at: Date.now() });
   const lines = list.map((b, i) => `${i + 1}: ${b.title}`).concat((more && more.lines) || []);
-  return fbText(env, psid, [String(text), lines.join('\n'), (more && more.foot) || ''].filter(Boolean).join('\n\n'));
+  return fbText(env, psid, [String(text), lines.join('\n'), (more && more.foot) || (lines.length ? 'Reply with a number.' : '')].filter(Boolean).join('\n\n'));
 }
 const FB_DEFAULT_MENU = { '1': 'FIND_OPPS', '2': 'INSIGHTS', '3': 'MY_PROFILE', '4': 'FAQS' };   // what 1, 2 and 3 mean when no other menu is waiting
 const pbtn = (title, payload) => ({ type: 'postback', title, payload });
@@ -2641,7 +2641,7 @@ function fbNext(st) {
 }
 function fbAsk(env, psid, s, pre) {
   const choices = s.opts || (s.yn ? ['Yes', 'No'] : null);
-  const body = (pre ? pre + '\n\n' : '') + s.q + (s.ex ? '\n' + s.ex : '') + (choices ? '\n\n' + choices.map((o, i) => `${i + 1}: ${o}`).join('\n') : '');
+  const body = (pre ? pre + '\n\n' : '') + s.q + (s.ex ? '\n' + s.ex : '') + (choices ? '\n\n' + choices.map((o, i) => `${i + 1}: ${o}`).join('\n') + '\n\nReply with a number.' : '');
   return fbText(env, psid, body, choices);   // numbered in the text for every phone; also quick replies above the typing bar where they show
 }
 async function fbStartOnboarding(env, psid, pre) {
@@ -2679,7 +2679,7 @@ async function fbAnswer(env, ctx, psid, text, st) {
   st.flow = 'review';
   st.profile.headline = st.profile.headline || st.profile.job_title || st.profile.course || '';
   await fbStateSet(env, psid, st);
-  return fbButtons(env, psid, `${FB_WARM[st.wi++ % FB_WARM.length]} Here is your career profile:\n\n${fbSummary(st.profile)}`, [pbtn('Submit Profile', 'SUBMIT_PROFILE'), pbtn('Edit Profile', 'EDIT_PROFILE')]);
+  return fbButtons(env, psid, `${FB_WARM[st.wi++ % FB_WARM.length]} Here is your career profile:\n\n${fbSummary(st.profile)}`, [pbtn('Submit Profile', 'SUBMIT_PROFILE'), pbtn('Edit Profile', 'EDIT_PROFILE')], { foot: 'Reply with a number.' });
 }
 
 // The profile as section headings with bullets, the same sections as the Edit Profile menu. No emojis. Empty sections are left out.
@@ -2707,7 +2707,7 @@ async function fbSubmit(env, ctx, psid, st) {
   await saveProfile(env, ctx, { deviceId: fbDev(psid), status: 'submitted', profile: st.profile });
   await fbLog(env, psid, 'profile_submitted');
   await fbStateClear(env, psid);
-  await fbButtons(env, psid, 'Confirmed 🎉\n\nYou have successfully created your career profile! I am now hunting opportunities for you 24/7, and I will message you every morning whenever I find matches. Enjoy your first 2 days free 🎁\n\nUntil then, enjoy a nice time.\n\nChania AI 😊', [pbtn('My Opportunities', 'FIND_OPPS')]);
+  await fbButtons(env, psid, 'Confirmed 🎉\n\nYou have successfully created your career profile! I am now hunting opportunities for you 24/7, and I will message you every morning whenever I find matches. Enjoy your first 2 days free 🎁\n\nUntil then, enjoy a nice time.\n\nChania AI 😊', [pbtn('My Opportunities', 'FIND_OPPS')], { foot: 'Reply with a number.' });
   // New users do not wait for 4 am: matching takes a few seconds after submitting, so check a few times and send what is found.
   for (const wait of (env.FB_POLL_MS ? String(env.FB_POLL_MS).split(',').map(Number) : [3000, 5000, 7000])) {
     await new Promise(r => setTimeout(r, wait));
@@ -2919,15 +2919,15 @@ async function fbMorningStep(env, m, inline) {
       const n = Math.min(r.n + pool, showCap(env));   // the same number the carousel will show
       if (!n) return { skip: true };
       const first = String(r.full_name || '').trim().split(/\s+/)[0] || 'there';
-      const out = await fbSendMorning(env, r.psid, { text: `Good Morning ${first}, we have found ${n} ${n === 1 ? 'opportunity' : 'opportunities'} matching your career profile today. Take time to review and apply.\n\n1: My Opportunities` });
+      const out = await fbSendMorning(env, r.psid, { text: `Good Morning ${first}, we have found ${n} ${n === 1 ? 'opportunity' : 'opportunities'} matching your career profile today. Take time to review and apply.\n\n1: My Opportunities\n2: My Insights\n\nReply with a number.` });
       if (out.ok) okPsids.push(r.psid);
       return out;
     }));
     outs.forEach((o, k) => { if (o.ok) sent++; else if (!o.skip && o.retry) failed.push(part[k].psid); if (o.rate) slow = true; });
     last = part[part.length - 1].psid;
   }
-  if (okPsids.length) {   // 1 means My Opportunities for everyone who just got the message; one batched write for the whole page
-    const stamp = Date.now(), st1 = JSON.stringify({ map: { '1': 'FIND_OPPS' }, at: stamp });
+  if (okPsids.length) {   // 1 = My Opportunities, 2 = My Insights, for everyone who just got the message; one batched write for the whole page
+    const stamp = Date.now(), st1 = JSON.stringify({ map: { '1': 'FIND_OPPS', '2': 'INSIGHTS' }, at: stamp });
     try { await env.DB.batch(okPsids.map(p => env.DB.prepare('INSERT OR REPLACE INTO fb_state (psid, st, at) VALUES (?, ?, ?)').bind('menu:' + p, st1, stamp))); }
     catch (e) { console.log('fb morning: menu write failed', String((e && e.message) || e)); }
   }
