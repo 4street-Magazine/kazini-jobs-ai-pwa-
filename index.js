@@ -3301,13 +3301,14 @@ async function fbNumberPayload(env, psid, t) {
   return map[t] || null;
 }
 
-// Saved LinkedIn job numbers have been landing on "page not found", so LinkedIn jobs are sent as a search for the title and company. Other addresses are left as they are.
-function jobLinkFor(m) {
+// LinkedIn job addresses are sent in the form that opens the exact job on a phone: /jobs/view/<job id>/ with the job-sheet settings. Other addresses are left as they are.
+function jobLinkFor(long) {
   try {
-    if (!/(^|\.)linkedin\.com$/i.test(new URL(m.apply_url).hostname)) return m.apply_url;
-    const words = [m.title, m.company].map(x => String(x || '').trim()).filter(Boolean).join(' ');
-    return words ? 'https://www.linkedin.com/jobs/search-results/?keywords=' + encodeURIComponent(words) : m.apply_url;
-  } catch (e) { return m.apply_url; }
+    const u = new URL(long);
+    if (!/(^|\.)linkedin\.com$/i.test(u.hostname)) return long;
+    const m = /^\/jobs\/view\/(?:externalApply\/)?(?:[^/]*-)?(\d{6,})\/?$/i.exec(u.pathname);
+    return m ? `https://www.linkedin.com/jobs/view/${m[1]}/?eBP=NON_CHARGEABLE_CHANNEL&openBottomSheet=true&isJobSearch=true&ebsKey=JobDetailBottomSheet${m[1]}&ebsNS=MemoryNamespace` : long;
+  } catch (e) { return long; }
 }
 // Short number links to employers' pages: chaniajobsai.co.ke/j/<number> forwards to the saved address. Codes start at 1000 and the same address keeps its code.
 const ensureJobLinks = env => env.DB.prepare('CREATE TABLE IF NOT EXISTS job_links (id INTEGER PRIMARY KEY AUTOINCREMENT, url TEXT NOT NULL UNIQUE)').run();
@@ -3318,13 +3319,13 @@ async function shortJobLink(env, long) {
     const row = await env.DB.prepare('SELECT id FROM job_links WHERE url = ?').bind(long).first();
     if (row) return 'https://chaniajobsai.co.ke/j/' + (999 + row.id);
   } catch (e) { console.error('short link failed', String((e && e.message) || e)); }
-  return long;   // never leave the person without a link
+  return jobLinkFor(long);   // never leave the person without a link
 }
 async function handleShortLink(env, code) {
   await ensureJobLinks(env);
   const row = await env.DB.prepare('SELECT url FROM job_links WHERE id = ?').bind(Number(code) - 999).first();
   if (!row || !/^https?:\/\//i.test(row.url)) return new Response('This job link was not found.', { status: 404 });
-  return new Response(null, { status: 302, headers: { Location: new URL(row.url).href } });
+  return new Response(null, { status: 302, headers: { Location: new URL(jobLinkFor(row.url)).href } });
 }
 
 // "Complete Application": the employer's link, sent as plain text so it can be tapped on any phone.
@@ -3332,7 +3333,7 @@ async function fbLink(env, ctx, psid, jobId) {
   const d = await fbMatches(env, ctx, psid);
   const m = fbFind(d, jobId);
   if (!m || !m.apply_url) return fbText(env, psid, 'That job link is no longer available. Type My Opportunities to see the latest ones 😊');
-  return fbText(env, psid, `👉 Follow this link to apply:\n${await shortJobLink(env, jobLinkFor(m))}`);
+  return fbText(env, psid, `👉 Follow this link to apply:\n${await shortJobLink(env, m.apply_url)}`);
 }
 
 async function fbHandleEvent(env, ctx, ev) {
