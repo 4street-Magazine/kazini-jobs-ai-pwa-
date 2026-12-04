@@ -1337,13 +1337,13 @@ If the user wants to find jobs or create a profile, tell them to tap "Create Pro
 // In Messenger the app tabs and per-job pricing do not apply: this replaces them for chats there
 const MESSENGER_KB = `
 ON FACEBOOK MESSENGER (this conversation is in Messenger, so these facts replace the app tabs and the pricing above)
-- The user chats with Chania AI on Messenger. The menu has these choices: "My Opportunities" (today's matched jobs), "My Career Profile" (view or edit the career profile) and "FAQs".
+- The user chats with Chania AI on Messenger. The menu has these choices: "My Opportunities" (today's matched jobs), "My Insights" (a daily summary of the job market for the user: new matched jobs, skills employers ask for, where the jobs are and job types), "My Career Profile" (view or edit the career profile) and "FAQs".
 - Chania AI hunts for opportunities for the user 24/7, every day, and messages them every morning whenever it finds matches. Do not describe when or how jobs are collected and matched.
 - FREE TRIAL: every new user gets 2 days (48 hours) free, starting the moment they submit their profile. The daily contribution starts when the 48 hours are over.
 - PRICING ON MESSENGER: after the free trial, a daily contribution of KSh ${'${KES}'} paid by M-Pesa prompt. It includes all the user's opportunities for today and a CV and cover letter tailored for each opportunity. Nothing is charged on a day with no matches.
 - To pay, the user taps "Pay Contribution"; an M-Pesa prompt appears on their phone and they enter their PIN only on that prompt.
 - To apply, the user taps "View Job" on a job card and then "Apply Job"; the tailored CV and cover letter are sent in the chat.
-- If the user wants jobs or a profile, tell them to tap "My Opportunities" or "My Career Profile" below.`.trim();
+- If the user wants jobs or a profile, tell them to tap "My Opportunities", "My Insights" or "My Career Profile" below.`.trim();
 
 function chatSystem(env, step, channel) {
   const support = env.SUPPORT_CONTACT ? `\nSupport contact: ${env.SUPPORT_CONTACT}` : '';
@@ -2438,6 +2438,7 @@ async function fbFirstName(env, psid) {
 
 const FB_MENU = [
   { type: 'postback', title: 'My Opportunities', payload: 'FIND_OPPS' },
+  { type: 'postback', title: 'My Insights', payload: 'INSIGHTS' },
   { type: 'postback', title: 'My Career Profile', payload: 'MY_PROFILE' },
   { type: 'postback', title: 'FAQs', payload: 'FAQS' },
 ];
@@ -2446,13 +2447,14 @@ const FB_MENU = [
 function fbFaqs(env, psid) {
   const days = trialDays(env);
   const faqs = [
-    ['What is Chania AI?', 'I hunt job opportunities that match your career profile 24/7, message you every morning whenever I find matches, and help you apply for them.'],
-    ['How much does it cost?', `${days ? `Your first ${days} days are free. After that there is` : 'There is'} a daily contribution of KSH ${dailyKes(env)}, paid by M-PESA. Nothing is charged until you enter your M-PESA PIN.`],
-    ['What does the contribution include?', "Your job opportunities for the day, plus a CV and cover letter tailored for each one."],
-    ['How do I apply?', 'Type a job number to see its details, then follow the steps under Apply Job.'],
-    ['Can I change my details?', 'Yes. Open My Career Profile and choose Edit Profile.'],
+    ['What is Chania AI?', 'Chania AI is a job-hunting assistant that finds job opportunities matching your career profile every day on the internet. Whenever it finds matches, it messages you every morning on Facebook and helps you to apply.'],
+    ['How much does it cost?', `${days ? `Your first ${days} days are free. After that, Chania AI charges` : 'Chania AI charges'} a daily contribution of KSH ${dailyKes(env)} to support the continued job-hunting service. The contribution is paid via M-PESA.`],
+    ['What does the contribution include?', 'The contribution you make includes your job opportunities for that day, each with a CV and cover letter tailored to every opportunity.'],
+    ['How do I apply?', 'To apply, type a job number to view its full details, then follow the steps under Apply Job.'],
+    ['Can I update my details?', 'Yes. Open My Career Profile and select Edit Profile.'],
+    ['Need help?', 'You can reach us at chaniajobsai@gmail.com'],
   ];
-  return fbButtons(env, psid, fbBold('Frequently asked questions') + '\n\n' + faqs.map(f => fbBold(f[0]) + '\n' + f[1]).join('\n\n'), FB_MENU.slice(0, 2));
+  return fbButtons(env, psid, fbBold('Frequently Asked Questions') + '\n\n' + faqs.map(f => fbBold(f[0]) + '\n' + f[1]).join('\n\n'), [FB_MENU[0], FB_MENU[2]]);
 }
 
 async function fbWelcome(env, psid) {
@@ -2517,7 +2519,7 @@ async function fbButtons(env, psid, text, buttons, more) {
   const lines = list.map((b, i) => `${i + 1}: ${b.title}`).concat((more && more.lines) || []);
   return fbText(env, psid, [String(text), lines.join('\n'), (more && more.foot) || ''].filter(Boolean).join('\n\n'));
 }
-const FB_DEFAULT_MENU = { '1': 'FIND_OPPS', '2': 'MY_PROFILE', '3': 'FAQS' };   // what 1, 2 and 3 mean when no other menu is waiting
+const FB_DEFAULT_MENU = { '1': 'FIND_OPPS', '2': 'INSIGHTS', '3': 'MY_PROFILE', '4': 'FAQS' };   // what 1, 2 and 3 mean when no other menu is waiting
 const pbtn = (title, payload) => ({ type: 'postback', title, payload });
 
 function fbNext(st) {
@@ -2601,6 +2603,30 @@ async function fbMatches(env, ctx, psid) {
   return r.ok ? r.json() : null;
 }
 const fbPct = m => m.open_entry ? 'Open • Entry level' : `${Math.round((m.score || 0) * 100)}% match`;
+
+/* My Insights: the same daily summary the PWA Insights tab shows (buildInsights), as a chat message. Free, like the PWA tab, and held back during the same window as the matches. */
+async function fbInsights(env, ctx, psid, st) {
+  if (st && st.flow === 'onboarding') return fbAsk(env, psid, st.Q[st.qi], "Let's finish your profile first 😊");
+  const row = await env.DB.prepare('SELECT status FROM profiles WHERE device_id = ?').bind(fbDev(psid)).first();
+  if (!row || row.status !== 'submitted') return fbStartOnboarding(env, psid, "Great 😊, let's create your career profile so I can study the job market for you.");
+  const win = discoverWindow(env, Date.now());
+  const back = [pbtn('My Opportunities', 'FIND_OPPS'), pbtn('My Career Profile', 'MY_PROFILE')];   // every insights reply ends with these two choices
+  if (win.working) return fbButtons(env, psid, "I'm hunting opportunities for you 24/7 😊 Your insights will be ready with this morning's matches.\n\nChania AI", back);
+  let i = null;
+  try { i = await buildInsights(env, fbDev(psid)); } catch (e) { console.error('messenger insights failed', String((e && e.message) || e)); }
+  if (!i) return fbButtons(env, psid, "I'm having trouble loading your insights right now. Please try again in a moment 🙏", back);
+  const L = i.locations || {}, T = i.types || {};
+  const lines = [fbBold('My Insights') + ' 📊', ''];
+  lines.push(`${fbBold(String(i.new_jobs || 0))} new ${i.new_jobs === 1 ? 'job' : 'jobs'} matched to you today · ${i.tracked_jobs || 0} jobs tracked in total`);
+  if (i.tip) lines.push('', '💡 ' + i.tip);
+  if ((i.skills || []).length) {
+    lines.push('', fbBold('Skills employers want from you'));
+    for (const s of i.skills) lines.push(`${s.have ? '✅' : '⚠️'} ${s.skill}: ${s.pct}% ${s.have ? '(you have it)' : '(gap)'}`);
+  }
+  lines.push('', fbBold('Where the jobs are'), `Nairobi ${L.nairobi || 0} · Other counties ${L.other || 0} · Remote ${L.remote || 0}`);
+  lines.push('', fbBold('Job types'), `Full-time ${T.full || 0} · Part-time ${T.part || 0} · Other ${T.other || 0}`);
+  return fbButtons(env, psid, lines.join('\n').slice(0, 1700), back);   // trimmed so the two choices below are never cut off by the 1,900-character message limit
+}
 
 async function fbFindOpps(env, ctx, psid, st) {
   if (st && st.flow === 'onboarding') return fbAsk(env, psid, st.Q[st.qi], "Let's finish your profile first 😊");
@@ -3366,6 +3392,7 @@ async function fbHandleEvent(env, ctx, ev) {
   if (payload === 'PAY_DAY') return fbPayDay(env, ctx, psid);
   if (st && st.flow === 'payphone' && text) return kePhone(text) ? fbPayDay(env, ctx, psid, text) : fbText(env, psid, 'That number does not look right. Please type a Safaricom number, eg. 0712 345 678');
   if (payload && (payload.startsWith('JOB:') || payload.startsWith('APPLY:')) && !(await fbHasDayPass(env, psid))) return fbAskContribution(env, psid);   // old cards stay closed until today's contribution is paid
+  if (payload === 'INSIGHTS') return fbInsights(env, ctx, psid, st);
   if (payload === 'MY_PROFILE') return fbMyProfile(env, ctx, psid, st);
   if (payload === 'FAQS') return fbFaqs(env, psid);
   if (payload === 'EDIT_PROFILE') return fbStartOnboarding(env, psid, 'No problem 😊 Let us go through your details again.');
@@ -3381,6 +3408,7 @@ async function fbHandleEvent(env, ctx, ev) {
   if (text && !payload && !(st && st.flow && st.flow !== 'chat')) {   // typed fallbacks for the two menu buttons, in case a client does not send button taps
     const t = text.trim().toLowerCase().replace(/[^a-z ]/g, '').trim();
     if (/^(my )?opportunit(y|ies)$|^(find )?(me )?(jobs|opportunities)$/.test(t)) return fbFindOpps(env, ctx, psid, st);
+    if (/^(my )?(daily )?insights?$/.test(t)) return fbInsights(env, ctx, psid, st);
     if (/^(my )?(career )?profile$/.test(t)) return fbMyProfile(env, ctx, psid, st);
     if (/^faqs?$/.test(t)) return fbFaqs(env, psid);
   }
