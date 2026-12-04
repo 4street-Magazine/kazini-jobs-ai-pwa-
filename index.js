@@ -3369,9 +3369,18 @@ function fbEditCurrent(p, s) {
   const v = p[s.k];
   return clean(Array.isArray(v) ? v.join(', ') : v).slice(0, 150);
 }
+const FB_LIST_KEYS = ['skills', 'certifications', 'achievements', 'languages', 'project_details'];   // answers that are lists: typing must add to them, not wipe them
+const FB_LIST_CHOICES = ['Add', 'Replace', 'Skip', 'Delete'];
 function fbEditAsk(env, psid, st, s, pre) {
-  const choices = s.opts || (s.yn ? ['Yes', 'No'] : null);
   const cur = fbEditCurrent(st.profile, s);
+  if (FB_LIST_KEYS.includes(s.k) && cur && !s.pj && !s.more) {
+    if (!st.mode) {   // something is already saved: ask what to do with it first
+      const body = (pre ? pre + '\n\n' : '') + s.q + '\n\nCurrent: ' + cur + '\n\n' + FB_LIST_CHOICES.map((o, i) => `${i + 1}: ${o}`).join('\n') + '\n\nType Cancel to stop.';
+      return fbText(env, psid, body, FB_LIST_CHOICES);
+    }
+    return fbText(env, psid, (pre ? pre + '\n\n' : '') + (st.mode === 'add' ? 'Type what you want to add 👇' : 'Type the new answer. It will replace the current one 👇') + (s.ex ? '\n' + s.ex : '') + '\n\nCurrent: ' + cur + '\n\nType Cancel to stop.');
+  }
+  const choices = s.opts || (s.yn ? ['Yes', 'No'] : null);
   const body = (pre ? pre + '\n\n' : '') + s.q + (s.ex ? '\n' + s.ex : '') + (cur ? '\n\nCurrent: ' + cur : '')
     + (choices ? '\n\n' + choices.map((o, i) => `${i + 1}: ${o}`).join('\n') : '')
     + (s.pj || s.more ? '\n\nType Cancel to stop.' : '\n\nType Skip to keep it, or Cancel to stop.');
@@ -3418,7 +3427,28 @@ async function fbEditAnswer(env, ctx, psid, text, st) {
     await fbStateClear(env, psid); return fbMyProfile(env, ctx, psid, null);
   }
   let pre = FB_WARM[(st.wi = (st.wi || 0) + 1) % FB_WARM.length];
-  if (/^(skip|keep|same|next)$/i.test(val)) {
+  const isList = FB_LIST_KEYS.includes(s.k) && !s.pj && !s.more;
+  const curVal = isList ? fbEditCurrent(st.profile, s) : '';
+  let listDone = false;
+  if (isList && curVal && !st.mode) {   // Add / Replace / Skip / Delete
+    const pick = ({ 1: 'add', 2: 'replace', 3: 'skip', 4: 'delete' })[val] || val.toLowerCase();
+    if (pick === 'add' || pick === 'replace') { st.mode = pick; await fbStateSet(env, psid, st); return fbEditAsk(env, psid, st, s); }
+    if (pick === 'skip' || pick === 'keep' || pick === 'same' || pick === 'next') { pre = 'Kept as it is 👌'; val = null; }
+    else if (pick === 'delete') { st.profile[s.k] = ''; st.changed = true; pre = 'Deleted 🗑️'; val = null; listDone = true; }
+    else { st.mode = 'add'; }   // typed text straight away: add it, never wipe what is saved
+  }
+  if (listDone) { /* already applied */ }
+  else if (isList && st.mode && val) {
+    const old = Array.isArray(st.profile[s.k]) ? st.profile[s.k].join(', ') : String(st.profile[s.k] || '').trim();
+    if (st.mode === 'add' && old) { st.profile[s.k] = old + (s.k === 'project_details' ? '. ' : ', ') + val; pre = 'Added ✅'; }
+    else { st.profile[s.k] = val; pre = st.mode === 'replace' ? 'Replaced ✅' : pre; }
+    if (st.profile[s.k] !== old) st.changed = true;
+    val = null;
+  }
+  if (isList) st.mode = null;
+  if (val === null && (listDone || isList)) {
+    // fall through to the next question with the list already updated
+  } else if (/^(skip|keep|same|next)$/i.test(val)) {
     if (s.pj) return fbEditAsk(env, psid, st, s, 'Please type your answer 🙂');
     pre = 'Kept as it is 👌'; val = null;
   } else if (s.yn) {
