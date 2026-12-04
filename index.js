@@ -3301,12 +3301,30 @@ async function fbNumberPayload(env, psid, t) {
   return map[t] || null;
 }
 
+// Short number links to employers' pages: chaniajobsai.co.ke/j/<number> forwards to the saved address. Codes start at 1000 and the same address keeps its code.
+const ensureJobLinks = env => env.DB.prepare('CREATE TABLE IF NOT EXISTS job_links (id INTEGER PRIMARY KEY AUTOINCREMENT, url TEXT NOT NULL UNIQUE)').run();
+async function shortJobLink(env, long) {
+  try {
+    await ensureJobLinks(env);
+    await env.DB.prepare('INSERT OR IGNORE INTO job_links (url) VALUES (?)').bind(long).run();
+    const row = await env.DB.prepare('SELECT id FROM job_links WHERE url = ?').bind(long).first();
+    if (row) return 'https://chaniajobsai.co.ke/j/' + (999 + row.id);
+  } catch (e) { console.error('short link failed', String((e && e.message) || e)); }
+  return long;   // never leave the person without a link
+}
+async function handleShortLink(env, code) {
+  await ensureJobLinks(env);
+  const row = await env.DB.prepare('SELECT url FROM job_links WHERE id = ?').bind(Number(code) - 999).first();
+  if (!row || !/^https?:\/\//i.test(row.url)) return new Response('This job link was not found.', { status: 404 });
+  return new Response(null, { status: 302, headers: { Location: new URL(row.url).href } });
+}
+
 // "Complete Application": the employer's link, sent as plain text so it can be tapped on any phone.
 async function fbLink(env, ctx, psid, jobId) {
   const d = await fbMatches(env, ctx, psid);
   const m = fbFind(d, jobId);
   if (!m || !m.apply_url) return fbText(env, psid, 'That job link is no longer available. Type My Opportunities to see the latest ones 😊');
-  return fbText(env, psid, `Opening the job listing:\n${m.apply_url}`);
+  return fbText(env, psid, `👉 Follow this link to apply:\n${await shortJobLink(env, m.apply_url)}`);
 }
 
 async function fbHandleEvent(env, ctx, ev) {
@@ -3386,6 +3404,8 @@ const worker = {
     if (req.method === 'OPTIONS') return new Response(null, { headers: cors(env) });
     try {
       if (url.pathname === '/health') return json(env, { ok: true });
+      const short = /^\/j\/(\d{1,12})\/?$/.exec(url.pathname);
+      if (short && (req.method === 'GET' || req.method === 'HEAD')) return await handleShortLink(env, short[1]);
 
       // Temporary diagnostic: open /ai-test in a browser to check the text AI. Remove once everything works.
       if (url.pathname === '/ai-test') {
