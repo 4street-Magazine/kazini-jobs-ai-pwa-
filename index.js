@@ -1258,6 +1258,34 @@ async function ensureInsightsTable(env) {
   await env.DB.prepare('CREATE TABLE IF NOT EXISTS insights (profile_id INTEGER PRIMARY KEY, day TEXT, data TEXT)').run();
   insightsTableReady = true;
 }
+// Studies a list of jobs against a profile: skills employers ask for, where the jobs are, job types, experience levels, who is hiring and the best match.
+function analyseJobs(p, jobs) {
+  const n = jobs.length;
+  const counts = new Map(), employers = new Map();
+  const loc = { nairobi: 0, other: 0, remote: 0 }, types = { full: 0, part: 0, other: 0 }, levels = { entry: 0, mid: 0, senior: 0 };
+  let best = null, sum = 0, scored = 0;
+  for (const j of jobs) {
+    const text = (clean(j.title) + ' ' + clean(j.description)).toLowerCase();
+    for (const [sk, re] of INSIGHT_RES) if (re.test(text)) counts.set(sk, (counts.get(sk) || 0) + 1);
+    if (j.remote) loc.remote++; else if (/nairobi/i.test(j.location || '')) loc.nairobi++; else loc.other++;
+    if (/part/i.test(j.employment_type || '')) types.part++; else if (/full/i.test(j.employment_type || '')) types.full++; else types.other++;
+    const req = requiredYears(j);
+    if (req !== null) { if (req <= 1) levels.entry++; else if (req <= 3) levels.mid++; else levels.senior++; }
+    const co = clean(j.company);
+    if (co) employers.set(co, (employers.get(co) || 0) + 1);
+    if (!j.open_entry && j.score > 0) { sum += j.score; scored++; if (!best || j.score > best.score) best = { title: clean(j.title), company: co, score: j.score }; }
+  }
+  const mine = (clean(Array.isArray(p.skills) ? p.skills.join(', ') : p.skills) + ' ' + clean(p.job_title) + ' ' + clean(p.course)).toLowerCase();
+  const skills = [...counts.entries()].sort((a, b) => b[1] - a[1]).slice(0, 5)
+    .map(([sk, c]) => ({ skill: sk, pct: Math.round(100 * c / n), have: mine.includes(sk.toLowerCase()) }));
+  const gap = skills.find(x => !x.have);
+  const tip = !n ? 'No new matches today. Check back tomorrow.'
+    : gap ? `Add ${gap.skill} to your CV. ${gap.pct}% of your matches ask for it.`
+    : 'Your skills match what employers want. Apply early.';
+  return { n, skills, locations: loc, types, levels, tip,
+    employers: [...employers.entries()].filter(e => e[1] >= 2).sort((a, b) => b[1] - a[1]).slice(0, 3),
+    best, avg: scored ? Math.round(100 * sum / scored) : null };
+}
 async function buildInsights(env, deviceId) {
   const prof = await env.DB.prepare('SELECT id, data FROM profiles WHERE device_id = ?').bind(deviceId).first();
   if (!prof) return null;
@@ -1267,28 +1295,14 @@ async function buildInsights(env, deviceId) {
   const cached = await env.DB.prepare('SELECT data FROM insights WHERE profile_id = ? AND day = ?').bind(prof.id, day).first();
   if (cached) { try { return JSON.parse(cached.data); } catch (e) { /* rebuild below */ } }
   let p = {}; try { p = JSON.parse(prof.data || '{}'); } catch (e) {}
+  // The same jobs the person is shown today: matches shown since the release time, plus matches not shown yet (carried over for CARRY_DAYS).
   const { results } = await env.DB.prepare(
-    'SELECT j.title, j.description, j.location, j.employment_type, j.remote FROM matches m JOIN jobs j ON j.id = m.job_id WHERE m.profile_id = ? AND m.created_at > ?'
-  ).bind(prof.id, Date.now() - DAY_MS).all();
+    'SELECT j.title, j.company, j.description, j.location, j.employment_type, j.remote, m.score FROM matches m JOIN jobs j ON j.id = m.job_id WHERE m.profile_id = ? AND ((m.shown_at IS NULL AND m.created_at > ?) OR m.shown_at >= ?)'
+  ).bind(prof.id, Date.now() - carryMs(env), releaseStart(env, Date.now())).all();
   const tracked = await env.DB.prepare('SELECT COUNT(*) AS n FROM jobs').first();
-  const n = results.length;
-  const counts = new Map();
-  const loc = { nairobi: 0, other: 0, remote: 0 }, types = { full: 0, part: 0, other: 0 };
-  for (const j of results) {
-    const text = (clean(j.title) + ' ' + clean(j.description)).toLowerCase();
-    for (const [sk, re] of INSIGHT_RES) if (re.test(text)) counts.set(sk, (counts.get(sk) || 0) + 1);
-    if (j.remote) loc.remote++; else if (/nairobi/i.test(j.location || '')) loc.nairobi++; else loc.other++;
-    if (/part/i.test(j.employment_type || '')) types.part++; else if (/full/i.test(j.employment_type || '')) types.full++; else types.other++;
-  }
-  const mine = (clean(Array.isArray(p.skills) ? p.skills.join(', ') : p.skills) + ' ' + clean(p.job_title) + ' ' + clean(p.course)).toLowerCase();
-  const skills = [...counts.entries()].sort((a, b) => b[1] - a[1]).slice(0, 5)
-    .map(([sk, c]) => ({ skill: sk, pct: Math.round(100 * c / n), have: mine.includes(sk.toLowerCase()) }));
-  const gap = skills.find(x => !x.have);
-  const tip = !n ? 'No new matches today. Check back tomorrow, and keep your profile up to date.'
-    : gap ? `Add ${gap.skill} to your CV today: ${gap.pct}% of the jobs matched to you ask for it.`
-    : 'Your skills cover what employers asked for today. Apply early, the best roles fill fast.';
-  const data = { new_jobs: n, tracked_jobs: tracked ? tracked.n : 0, skills, locations: loc, types, tip, day };
-  if (n) await env.DB.prepare('INSERT OR REPLACE INTO insights (profile_id, day, data) VALUES (?, ?, ?)').bind(prof.id, day, JSON.stringify(data)).run();   // an empty day is not saved, so it is rebuilt once matches arrive
+  const a = analyseJobs(p, results);
+  const data = { new_jobs: a.n, tracked_jobs: tracked ? tracked.n : 0, skills: a.skills, locations: a.locations, types: a.types, tip: a.tip, day };
+  if (a.n) await env.DB.prepare('INSERT OR REPLACE INTO insights (profile_id, day, data) VALUES (?, ?, ?)').bind(prof.id, day, JSON.stringify(data)).run();   // an empty day is not saved, so it is rebuilt once matches arrive
   return data;
 }
 
@@ -2604,28 +2618,36 @@ async function fbMatches(env, ctx, psid) {
 }
 const fbPct = m => m.open_entry ? 'Open • Entry level' : `${Math.round((m.score || 0) * 100)}% match`;
 
-/* My Insights: the same daily summary the PWA Insights tab shows (buildInsights), as a chat message. Free, like the PWA tab, and held back during the same window as the matches. */
+/* My Insights: a daily market brief built from exactly the opportunities shown in My Opportunities today (plus any applied for), so the two always agree. Free: no contribution needed. Bullets only, no emojis. */
 async function fbInsights(env, ctx, psid, st) {
   if (st && st.flow === 'onboarding') return fbAsk(env, psid, st.Q[st.qi], "Let's finish your profile first 😊");
-  const row = await env.DB.prepare('SELECT status FROM profiles WHERE device_id = ?').bind(fbDev(psid)).first();
+  const row = await env.DB.prepare('SELECT status, data FROM profiles WHERE device_id = ?').bind(fbDev(psid)).first();
   if (!row || row.status !== 'submitted') return fbStartOnboarding(env, psid, "Great 😊, let's create your career profile so I can study the job market for you.");
-  const win = discoverWindow(env, Date.now());
   const back = [pbtn('My Opportunities', 'FIND_OPPS'), pbtn('My Career Profile', 'MY_PROFILE')];   // every insights reply ends with these two choices
-  if (win.working) return fbButtons(env, psid, "I'm hunting opportunities for you 24/7 😊 Your insights will be ready with this morning's matches.\n\nChania AI", back);
-  let i = null;
-  try { i = await buildInsights(env, fbDev(psid)); } catch (e) { console.error('messenger insights failed', String((e && e.message) || e)); }
-  if (!i) return fbButtons(env, psid, "I'm having trouble loading your insights right now. Please try again in a moment 🙏", back);
-  const L = i.locations || {}, T = i.types || {};
-  const lines = [fbBold('My Insights') + ' 📊', ''];
-  lines.push(`${fbBold(String(i.new_jobs || 0))} new ${i.new_jobs === 1 ? 'job' : 'jobs'} matched to you today · ${i.tracked_jobs || 0} jobs tracked in total`);
-  if (i.tip) lines.push('', '💡 ' + i.tip);
-  if ((i.skills || []).length) {
-    lines.push('', fbBold('Skills employers want from you'));
-    for (const s of i.skills) lines.push(`${s.have ? '✅' : '⚠️'} ${s.skill}: ${s.pct}% ${s.have ? '(you have it)' : '(gap)'}`);
-  }
-  lines.push('', fbBold('Where the jobs are'), `Nairobi ${L.nairobi || 0} · Other counties ${L.other || 0} · Remote ${L.remote || 0}`);
-  lines.push('', fbBold('Job types'), `Full-time ${T.full || 0} · Part-time ${T.part || 0} · Other ${T.other || 0}`);
-  return fbButtons(env, psid, lines.join('\n').slice(0, 1700), back);   // trimmed so the two choices below are never cut off by the 1,900-character message limit
+  const d = await fbMatches(env, ctx, psid);
+  if (!d) return fbButtons(env, psid, "I can't load your insights right now. Please try again shortly.", back);
+  if (d.state === 'working') return fbButtons(env, psid, "I'm hunting jobs for you 24/7. Your insights will be ready this morning.\n\nChania AI", back);
+  let p = {}; try { p = JSON.parse(row.data || '{}'); } catch (e) {}
+  const jobs = [...(d.matches || []), ...(d.applied || [])];
+  const a = analyseJobs(p, jobs), B = fbBold;
+  const head = `${B('My Insights')}\nYour daily market brief`;
+  if (!a.n) return fbButtons(env, psid, `${head}\n\nNo matches yet today. I keep hunting 24/7. I will message you every morning when I find some.\n\n${B('Your Next Step')}\n• Keep your profile up to date.`, back);
+  const sections = [];
+  const glance = [`• ${a.n} ${a.n === 1 ? 'opportunity' : 'opportunities'} matched today`];
+  if (a.best) glance.push(`• Best match: ${Math.round(a.best.score * 100)}% (${a.best.title.slice(0, 45)})`);
+  if (a.avg !== null) glance.push(`• Average match: ${a.avg}%`);
+  if ((d.applied || []).length) glance.push(`• Applications sent today: ${d.applied.length}`);
+  sections.push(`${B('Today at a Glance')}\n${glance.join('\n')}`);
+  if (a.skills.length) sections.push(`${B('Skills in Demand')}\n` + a.skills.map(x => `• ${x.skill}: ${x.pct}% of jobs ${x.have ? '(you have it)' : '(skill gap)'}`).join('\n'));
+  const L = a.locations, T = a.types, V = a.levels;
+  sections.push(`${B('Where the Jobs Are')}\n• Nairobi: ${L.nairobi}\n• Other counties: ${L.other}\n• Remote: ${L.remote}`);
+  sections.push(`${B('Job Types')}\n• Full-time: ${T.full}\n• Part-time: ${T.part}\n• Other: ${T.other}`);
+  if (V.entry + V.mid + V.senior) sections.push(`${B('Experience Level')}\n• Entry-level: ${V.entry}\n• Mid-level: ${V.mid}\n• Senior: ${V.senior}`);
+  if (a.employers.length) sections.push(`${B('Employers Hiring Most')}\n` + a.employers.map(e => `• ${e[0].slice(0, 40)}: ${e[1]} roles`).join('\n'));
+  const tip = `${B('Your Next Step')}\n• ${a.tip.replace('. ', '.\n')}`;   // second sentence on its own line
+  let out = head;
+  for (const sec of sections) { if ((out + '\n\n' + sec).length + tip.length + 2 > 1700) break; out += '\n\n' + sec; }   // keeps the whole message, and the two choices below it, inside Messenger's limit
+  return fbButtons(env, psid, out + '\n\n' + tip, back);
 }
 
 async function fbFindOpps(env, ctx, psid, st) {
