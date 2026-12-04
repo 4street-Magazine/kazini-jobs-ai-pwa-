@@ -3301,6 +3301,14 @@ async function fbNumberPayload(env, psid, t) {
   return map[t] || null;
 }
 
+// Saved LinkedIn job numbers have been landing on "page not found", so LinkedIn jobs are sent as a search for the title and company. Other addresses are left as they are.
+function jobLinkFor(m) {
+  try {
+    if (!/(^|\.)linkedin\.com$/i.test(new URL(m.apply_url).hostname)) return m.apply_url;
+    const words = [m.title, m.company].map(x => String(x || '').trim()).filter(Boolean).join(' ');
+    return words ? 'https://www.linkedin.com/jobs/search-results/?keywords=' + encodeURIComponent(words) : m.apply_url;
+  } catch (e) { return m.apply_url; }
+}
 // Short number links to employers' pages: chaniajobsai.co.ke/j/<number> forwards to the saved address. Codes start at 1000 and the same address keeps its code.
 const ensureJobLinks = env => env.DB.prepare('CREATE TABLE IF NOT EXISTS job_links (id INTEGER PRIMARY KEY AUTOINCREMENT, url TEXT NOT NULL UNIQUE)').run();
 async function shortJobLink(env, long) {
@@ -3324,7 +3332,7 @@ async function fbLink(env, ctx, psid, jobId) {
   const d = await fbMatches(env, ctx, psid);
   const m = fbFind(d, jobId);
   if (!m || !m.apply_url) return fbText(env, psid, 'That job link is no longer available. Type My Opportunities to see the latest ones 😊');
-  return fbText(env, psid, `👉 Follow this link to apply:\n${await shortJobLink(env, m.apply_url)}`);
+  return fbText(env, psid, `👉 Follow this link to apply:\n${await shortJobLink(env, jobLinkFor(m))}`);
 }
 
 async function fbHandleEvent(env, ctx, ev) {
