@@ -2582,19 +2582,24 @@ async function fbAnswer(env, ctx, psid, text, st) {
   return fbButtons(env, psid, `${FB_WARM[st.wi++ % FB_WARM.length]} Here is your career profile:\n\n${fbSummary(st.profile)}`, [pbtn('Submit Profile', 'SUBMIT_PROFILE'), pbtn('Edit Profile', 'EDIT_PROFILE')]);
 }
 
+// The profile as section headings with bullets, the same sections as the Edit Profile menu. No emojis. Empty sections are left out.
 function fbSummary(p) {
-  const L = [];
-  if (p.full_name) L.push('👤 ' + p.full_name + (p.headline ? ' • ' + p.headline : ''));
-  const edu = [p.education, p.course].filter(Boolean).join(' in ');
-  if (edu || p.institution) L.push('🎓 ' + [edu, p.institution, p.education_period].filter(Boolean).join(', '));
-  if (p.skills) L.push('🛠 ' + clean(Array.isArray(p.skills) ? p.skills.join(', ') : p.skills));
-  if (p.job_title || p.workplace) L.push('💼 ' + [p.job_title, p.workplace, p.work_period].filter(Boolean).join(', '));
-  (p.past_jobs || []).forEach(j => { if (j && (j.title || j.company)) L.push('💼 ' + [j.title, j.company, j.period].filter(Boolean).join(', ')); });
-  if (p.years_experience) L.push('⏳ ' + p.years_experience + ' years of experience');
-  if (p.certifications) L.push('📜 ' + clean(p.certifications));
-  if (p.languages) L.push('🗣 ' + clean(p.languages));
-  if (p.phone) L.push('📞 ' + p.phone);
-  return L.join('\n');
+  const B = fbBold, txt = v => clean(Array.isArray(v) ? v.join(', ') : v);
+  const sections = [];
+  const add = (title, lines) => { lines = lines.filter(Boolean); if (lines.length) sections.push(`${B(title)}\n${lines.map(l => '• ' + l).join('\n')}`); };
+  const name = txt(p.full_name), head = txt(p.headline);
+  add('Name and Phone', [name && head && head.toLowerCase() !== name.toLowerCase() ? `${name} (${head})` : name || head, txt(p.phone)]);
+  add('Education', [[txt(p.education), txt(p.course)].filter(Boolean).join(' in '), [txt(p.institution), txt(p.education_period)].filter(Boolean).join(', ')]);
+  add('Skills', [txt(p.skills)]);
+  const cur = [p.job_title, p.workplace, p.work_period].map(txt).filter(Boolean).join(', ');
+  const past = (p.past_jobs || []).filter(j => j && (j.title || j.company)).slice(0, 5).map(j => 'Past: ' + [j.title, j.company, j.period].map(txt).filter(Boolean).join(', '));
+  add('Work Experience', [cur && 'Current: ' + cur, ...past, txt(p.years_experience) && `Experience: ${txt(p.years_experience)} ${parseFloat(p.years_experience) === 1 ? 'year' : 'years'}`]);
+  add('Certifications and Projects', [txt(p.certifications) && 'Certifications: ' + txt(p.certifications),
+    p.projects === 'Yes' ? (txt(p.project_details) && 'Projects: ' + txt(p.project_details)) : p.projects === 'No' ? 'Projects: None' : '']);
+  add('Achievements and Languages', [txt(p.achievements) && 'Achievements: ' + txt(p.achievements), txt(p.languages) && 'Languages: ' + txt(p.languages)]);
+  let out = '';
+  for (const sec of sections) { if ((out + '\n\n' + sec).length > 1600) break; out += (out ? '\n\n' : '') + sec; }   // keeps the buttons below it inside Messenger's message limit
+  return out;
 }
 
 async function fbSubmit(env, ctx, psid, st) {
@@ -2618,7 +2623,7 @@ async function fbMatches(env, ctx, psid) {
 }
 const fbPct = m => m.open_entry ? 'Open • Entry level' : `${Math.round((m.score || 0) * 100)}% match`;
 
-/* My Insights: a daily market brief built from exactly the opportunities shown in My Opportunities today (plus any applied for), so the two always agree. Free: no contribution needed. Bullets only, no emojis. */
+/* My Insights: a daily market brief built from exactly the opportunities shown in My Opportunities today (at most SHOW_CAP), so the two always agree. Free: no contribution needed. Bullets only, no emojis. */
 async function fbInsights(env, ctx, psid, st) {
   if (st && st.flow === 'onboarding') return fbAsk(env, psid, st.Q[st.qi], "Let's finish your profile first 😊");
   const row = await env.DB.prepare('SELECT status, data FROM profiles WHERE device_id = ?').bind(fbDev(psid)).first();
@@ -2628,7 +2633,7 @@ async function fbInsights(env, ctx, psid, st) {
   if (!d) return fbButtons(env, psid, "I can't load your insights right now. Please try again shortly.", back);
   if (d.state === 'working') return fbButtons(env, psid, "I'm hunting jobs for you 24/7. Your insights will be ready this morning.\n\nChania AI", back);
   let p = {}; try { p = JSON.parse(row.data || '{}'); } catch (e) {}
-  const jobs = [...(d.matches || []), ...(d.applied || [])];
+  const jobs = (d.matches || []).slice(0, showCap(env));   // only the opportunities on the list today, never more than SHOW_CAP (10); applied jobs are counted separately
   const a = analyseJobs(p, jobs), B = fbBold;
   const head = `${B('My Insights')}\nYour daily market brief`;
   if (!a.n) return fbButtons(env, psid, `${head}\n\nNo matches yet today. I keep hunting 24/7. I will message you every morning when I find some.\n\n${B('Your Next Step')}\n• Keep your profile up to date.`, back);
@@ -3338,12 +3343,122 @@ async function fbApplied(env, psid, jobId) {
   return fbText(env, psid, 'Great 😊, I have marked this application as completed. Best of luck to you!\n\nChania AI');
 }
 
+/* ---------- Edit one section of the profile (no onboarding again) ----------
+   My Career Profile > Edit Profile > pick a section > only that section's questions, each showing the current answer. "Skip" keeps it.
+   Nothing is saved until the last question is answered, and the profile never goes back to draft, so quitting half way loses nothing. ---------- */
+const FB_EDIT_SECTIONS = [
+  { t: 'Name and Phone', keys: ['full_name', 'phone'] },
+  { t: 'Education', keys: ['education', 'institution', 'course', 'education_period'] },
+  { t: 'Skills', keys: ['skills'] },
+  { t: 'Work Experience', keys: ['work_experience', 'currently_working', 'workplace', 'job_title', 'responsibilities', 'work_period', 'related_to_study', 'past_any', 'years_experience'] },
+  { t: 'Certifications and Projects', keys: ['certifications', 'projects', 'project_details'] },
+  { t: 'Achievements and Languages', keys: ['achievements', 'languages'] },
+];
+const FB_EDIT_IDLE_MS = 30 * 60000;   // an edit left alone for 30 minutes is dropped, so a later "hi" is not taken as an answer
+const fbEditOpen = (env, psid) => fbButtons(env, psid, 'What would you like to edit?', FB_EDIT_SECTIONS.map((x, i) => pbtn(x.t, 'EDIT_SEC:' + (i + 1))));
+const fbReviewOf = st => ({ flow: 'review', Q: [], qi: 0, pjCur: {}, wi: 0, profile: st.baseProfile });   // back to the first-time review, with the answers as they were before the edit began
+async function fbEditMenu(env, ctx, psid, st) {
+  if (st && st.flow === 'review') return fbEditOpen(env, psid);   // first-time review: edit sections of the draft before submitting
+  const row = await env.DB.prepare('SELECT status FROM profiles WHERE device_id = ?').bind(fbDev(psid)).first();
+  if (!row || row.status !== 'submitted') return fbStartOnboarding(env, psid, 'Let us set up your profile first.');
+  return fbEditOpen(env, psid);
+}
+function fbEditCurrent(p, s) {
+  if (s.pj || s.more) return '';
+  if (s.k === 'past_any') { const n = (p.past_jobs || []).length; return n ? `${n} past ${n === 1 ? 'job' : 'jobs'} listed` : ''; }
+  const v = p[s.k];
+  return clean(Array.isArray(v) ? v.join(', ') : v).slice(0, 150);
+}
+function fbEditAsk(env, psid, st, s, pre) {
+  const choices = s.opts || (s.yn ? ['Yes', 'No'] : null);
+  const cur = fbEditCurrent(st.profile, s);
+  const body = (pre ? pre + '\n\n' : '') + s.q + (s.ex ? '\n' + s.ex : '') + (cur ? '\n\nCurrent: ' + cur : '')
+    + (choices ? '\n\n' + choices.map((o, i) => `${i + 1}: ${o}`).join('\n') : '')
+    + (s.pj || s.more ? '\n\nType Cancel to stop.' : '\n\nType Skip to keep it, or Cancel to stop.');
+  return fbText(env, psid, body, choices && !s.pj && !s.more ? choices.concat('Skip') : choices);
+}
+async function fbEditSection(env, ctx, psid, n, cur) {
+  const sec = FB_EDIT_SECTIONS[n - 1];
+  if (!sec) return fbEditMenu(env, ctx, psid, cur);
+  const review = !!(cur && cur.flow === 'review' && cur.profile);
+  let p = {};
+  if (review) p = JSON.parse(JSON.stringify(cur.profile));
+  else {
+    const row = await env.DB.prepare('SELECT status, data FROM profiles WHERE device_id = ?').bind(fbDev(psid)).first();
+    if (!row || row.status !== 'submitted') return fbStartOnboarding(env, psid, 'Let us set up your profile first.');
+    try { p = JSON.parse(row.data || '{}'); } catch (e) {}
+  }
+  if (!Array.isArray(p.past_jobs)) p.past_jobs = [];
+  const st = { flow: 'edit', wi: 0, sec: n, Q: FB_STEPS.filter(x => sec.keys.includes(x.k)), qi: -1, pjCur: {}, profile: p, changed: false, at: Date.now() };
+  if (review) { st.review = true; st.baseProfile = cur.profile; }
+  const first = fbNext(st);
+  if (!first) return fbEditOpen(env, psid);
+  await fbStateSet(env, psid, st);
+  return fbEditAsk(env, psid, st, first, fbBold(sec.t));
+}
+const fbReviewButtons = (env, psid, text, p) => fbButtons(env, psid, `${text}\n\n${fbSummary(p)}`, [pbtn('Submit Profile', 'SUBMIT_PROFILE'), pbtn('Edit Profile', 'EDIT_PROFILE')]);
+async function fbEditFinish(env, ctx, psid, st) {
+  const p = st.profile;
+  p.headline = p.job_title || p.course || p.headline || '';
+  if (st.review) {   // first-time review: save as the draft and go back to Submit Profile
+    await saveProfile(env, ctx, { deviceId: fbDev(psid), status: 'draft', profile: p });
+    await fbStateSet(env, psid, { flow: 'review', Q: [], qi: 0, pjCur: {}, wi: 0, profile: p });
+    return fbReviewButtons(env, psid, 'Updated 😊 Here is your career profile:', p);
+  }
+  await saveProfile(env, ctx, { deviceId: fbDev(psid), status: 'submitted', profile: p });   // an unchanged profile is not re-matched
+  await fbStateClear(env, psid);
+  return fbButtons(env, psid, `Done 😊 Your profile is updated.\n\n${fbSummary(p)}` + (st.changed ? '\n\nYour matches will update.' : ''),
+    [pbtn('Edit Another Section', 'EDIT_MENU'), pbtn('My Opportunities', 'FIND_OPPS')]);
+}
+async function fbEditAnswer(env, ctx, psid, text, st) {
+  const s = st.Q[st.qi]; let val = String(text || '').trim().slice(0, 500);
+  if (!val) return fbEditAsk(env, psid, st, s);
+  if (/^(cancel|stop|exit|back|menu|hi|hello|hey)$/i.test(val)) {   // nothing was saved
+    if (st.review) { const rs = fbReviewOf(st); await fbStateSet(env, psid, rs); return fbReviewButtons(env, psid, 'Here is your career profile:', rs.profile); }
+    await fbStateClear(env, psid); return fbMyProfile(env, ctx, psid, null);
+  }
+  let pre = FB_WARM[(st.wi = (st.wi || 0) + 1) % FB_WARM.length];
+  if (/^(skip|keep|same|next)$/i.test(val)) {
+    if (s.pj) return fbEditAsk(env, psid, st, s, 'Please type your answer 🙂');
+    pre = 'Kept as it is 👌'; val = null;
+  } else if (s.yn) {
+    if (/^[12]$/.test(val)) val = val === '1' ? 'Yes' : 'No';
+    const y = /^(yes|y|yeah|yep|ndio|sure|i do|i have)\b/i.test(val), n = /^(no|n|nope|nah|hapana|none|i don'?t)\b/i.test(val);
+    if (!y && !n) return fbEditAsk(env, psid, st, s, 'Please answer Yes or No 🙂');
+    val = y ? 'Yes' : 'No';
+  } else if (s.opts) {
+    if (/^\d$/.test(val) && s.opts[+val - 1]) val = s.opts[+val - 1];
+    const o = s.opts.find(x => x.toLowerCase() === val.toLowerCase());
+    if (!o) return fbEditAsk(env, psid, st, s, 'Please choose one from the options 👇');
+    val = o;
+  } else if (s.k === 'phone') {
+    if (!normalisePhone(val)) return fbEditAsk(env, psid, st, s, 'That number does not look right. Please send a Kenyan number 🙂');
+  } else if (s.k === 'years_experience') {
+    if (!(parseFloat(val) >= 0)) return fbEditAsk(env, psid, st, s, 'Please send the number of years, for example 3 🙂');
+  }
+  const p = st.profile;
+  if (val !== null) {
+    if (s.pj) { st.pjCur[s.k] = val; if (s.k === 'period') { p.past_jobs.push(st.pjCur); st.pjCur = {}; } st.changed = true; }
+    else if (!s.more) { if (p[s.k] !== val) st.changed = true; p[s.k] = val; }
+    // answers that switch a branch off also clear what hung on it, so old details do not linger
+    if (s.k === 'work_experience' && val === 'No') { for (const k of ['currently_working', 'workplace', 'job_title', 'responsibilities', 'work_period', 'related_to_study', 'past_any', 'years_experience']) p[k] = ''; p.past_jobs = []; }
+    if (s.k === 'currently_working' && val === 'No') for (const k of ['workplace', 'job_title', 'responsibilities', 'work_period', 'related_to_study']) p[k] = '';
+    if (s.k === 'projects' && val === 'No') p.project_details = '';
+    if (s.k === 'past_any') p.past_jobs = [];   // "Yes" means the list is typed again from the start
+    if (val === 'Yes' && (s.k === 'past_any' || s.more)) st.Q.splice(st.qi + 1, 0, ...FB_PJ);
+  }
+  const n = fbNext(st);
+  st.at = Date.now();
+  if (n) { await fbStateSet(env, psid, st); return fbEditAsk(env, psid, st, n, pre); }
+  return fbEditFinish(env, ctx, psid, st);
+}
+
 async function fbMyProfile(env, ctx, psid, st) {
   if (st && st.flow === 'onboarding') return fbAsk(env, psid, st.Q[st.qi], "Let's finish your profile first 😊");
   const row = await env.DB.prepare('SELECT status, data FROM profiles WHERE device_id = ?').bind(fbDev(psid)).first();
   if (!row || row.status !== 'submitted') return fbStartOnboarding(env, psid, "Let us set up your profile 😊");
   let p = {}; try { p = JSON.parse(row.data || '{}'); } catch (e) {}
-  return fbButtons(env, psid, 'Here is your career profile:\n\n' + fbSummary(p), [pbtn('My Opportunities', 'FIND_OPPS'), pbtn('Edit Profile', 'EDIT_PROFILE')]);
+  return fbButtons(env, psid, 'Here is your career profile:\n\n' + fbSummary(p), [pbtn('My Opportunities', 'FIND_OPPS'), pbtn('Edit Profile', 'EDIT_MENU')]);
 }
 
 // A typed number becomes the payload a button used to send: 8 and up open that job, 00 moves to the next job, other single digits pick from the last menu.
@@ -3403,13 +3518,21 @@ async function fbHandleEvent(env, ctx, ev) {
   if (!psid) return;
   let text = ev.message && ev.message.text;
   let payload = ev.postback ? ev.postback.payload : (ev.message && ev.message.quick_reply ? ev.message.quick_reply.payload : null);
-  const st = await fbStateGet(env, psid);
+  let st = await fbStateGet(env, psid);
+  if (st && st.flow === 'edit' && Date.now() - (st.at || 0) > FB_EDIT_IDLE_MS) {   // an old, abandoned edit: dropped, and a first-time review goes back to how it was
+    if (st.review) { st = fbReviewOf(st); await fbStateSet(env, psid, st); } else { await fbStateClear(env, psid); st = null; }
+  }
   await env.DB.prepare('CREATE TABLE IF NOT EXISTS fb_seen (psid TEXT PRIMARY KEY, at INTEGER NOT NULL)').run();
   await env.DB.prepare('INSERT OR REPLACE INTO fb_seen (psid, at) VALUES (?, ?)').bind(psid, Date.now()).run();   // opens Messenger's 24-hour window for the morning message
-  if (!payload && text && /^\d{1,2}$/.test(text.trim()) && !(st && (st.flow === 'onboarding' || st.flow === 'payphone'))) {   // a typed number: a job number, 00 for the next job, or a choice from the last menu (profile answers keep priority)
+  if (!payload && text && /^\d{1,2}$/.test(text.trim()) && !(st && (st.flow === 'onboarding' || st.flow === 'payphone' || st.flow === 'edit'))) {   // a typed number: a job number, 00 for the next job, or a choice from the last menu (profile answers keep priority)
     const p = await fbNumberPayload(env, psid, text.trim());
     if (p) { payload = p; text = null; }
   }
+  if (st && st.flow === 'edit' && payload && /^(FIND_OPPS|INSIGHTS|MY_PROFILE|FAQS|EDIT_|SUBMIT_PROFILE|PAY_DAY|JOB:|APPLY:)/.test(payload)) {   // a menu choice leaves the edit; nothing was saved
+    if (st.review) { st = fbReviewOf(st); await fbStateSet(env, psid, st); } else { await fbStateClear(env, psid); st = null; }
+  }
+  if (payload === 'EDIT_MENU') return fbEditMenu(env, ctx, psid, st);
+  if (payload && payload.startsWith('EDIT_SEC:')) return fbEditSection(env, ctx, psid, parseInt(payload.slice(9), 10), st);
   if (payload === 'FIND_OPPS') return fbFindOpps(env, ctx, psid, st);
   if (payload === 'PAY_DAY') return fbPayDay(env, ctx, psid);
   if (st && st.flow === 'payphone' && text) return kePhone(text) ? fbPayDay(env, ctx, psid, text) : fbText(env, psid, 'That number does not look right. Please type a Safaricom number, eg. 0712 345 678');
@@ -3417,7 +3540,7 @@ async function fbHandleEvent(env, ctx, ev) {
   if (payload === 'INSIGHTS') return fbInsights(env, ctx, psid, st);
   if (payload === 'MY_PROFILE') return fbMyProfile(env, ctx, psid, st);
   if (payload === 'FAQS') return fbFaqs(env, psid);
-  if (payload === 'EDIT_PROFILE') return fbStartOnboarding(env, psid, 'No problem 😊 Let us go through your details again.');
+  if (payload === 'EDIT_PROFILE') return fbEditMenu(env, ctx, psid, st);   // sections, not the whole questionnaire again
   if (payload === 'SUBMIT_PROFILE') return fbSubmit(env, ctx, psid, st);
   if (payload && payload.startsWith('JOB:')) return fbJobDetails(env, ctx, psid, payload.slice(4));
   if (payload && payload.startsWith('APPLY:')) return fbApply(env, ctx, psid, payload.slice(6));
@@ -3426,6 +3549,7 @@ async function fbHandleEvent(env, ctx, ev) {
   if (payload === 'JOB_LAST') return fbText(env, psid, 'That was the last job for today. Type a job number to open any of them again.');
   if (payload && payload.startsWith('JOB_NONE:')) return fbText(env, psid, `I couldn't find job ${payload.slice(9)}. Type My Opportunities to see today's list 😊`);
   if (st && st.flow === 'onboarding' && text) return fbAnswer(env, ctx, psid, text, st);
+  if (st && st.flow === 'edit' && text) return fbEditAnswer(env, ctx, psid, text, st);
   if (st && st.flow === 'review' && text) return /submit|confirm|done|yes/i.test(text) ? fbSubmit(env, ctx, psid, st) : fbButtons(env, psid, 'Choose Submit Profile when you are happy with your details 😊', [pbtn('Submit Profile', 'SUBMIT_PROFILE'), pbtn('Edit Profile', 'EDIT_PROFILE')]);
   if (text && !payload && !(st && st.flow && st.flow !== 'chat')) {   // typed fallbacks for the two menu buttons, in case a client does not send button taps
     const t = text.trim().toLowerCase().replace(/[^a-z ]/g, '').trim();
