@@ -2412,11 +2412,27 @@ async function fbSend(env, psid, message) {
   return res.ok;
 }
 
+// First name from Facebook (profile, then the conversation's participant name), then the name typed in the career profile.
 async function fbFirstName(env, psid) {
+  const token = encodeURIComponent(env.MESSENGER_PAGE_TOKEN || '');
+  const first = n => String(n || '').trim().split(/\s+/)[0];
   try {
-    const res = await fetch(graphUrl(env, psid) + `?fields=first_name&access_token=${encodeURIComponent(env.MESSENGER_PAGE_TOKEN || '')}`);
+    const res = await fetch(graphUrl(env, psid) + `?fields=first_name&access_token=${token}`);
     if (res.ok) { const d = await res.json(); if (d && d.first_name) return d.first_name; }
-  } catch (e) { /* fall back to a plain greeting */ }
+    else console.error('messenger profile name failed', res.status, (await res.text()).slice(0, 300));
+  } catch (e) { console.error('messenger profile name failed', String((e && e.message) || e)); }
+  try {
+    const res = await fetch(graphUrl(env, 'me/conversations') + `?platform=messenger&user_id=${psid}&fields=participants&access_token=${token}`);
+    if (res.ok) {
+      const d = await res.json(), people = (((d.data || [])[0] || {}).participants || {}).data || [];
+      const me = people.find(x => String(x.id) === String(psid));
+      if (me && first(me.name)) return first(me.name);
+    } else console.error('messenger conversation name failed', res.status, (await res.text()).slice(0, 300));
+  } catch (e) { console.error('messenger conversation name failed', String((e && e.message) || e)); }
+  try {
+    const row = await env.DB.prepare('SELECT full_name FROM profiles WHERE device_id = ?').bind(fbDev(psid)).first();
+    if (row && first(row.full_name)) return first(row.full_name);
+  } catch (e) { /* no saved profile */ }
   return 'there';
 }
 
@@ -2427,7 +2443,7 @@ const FB_MENU = [
 
 async function fbWelcome(env, psid) {
   const name = await fbFirstName(env, psid);
-  return fbSend(env, psid, { attachment: { type: 'template', payload: { template_type: 'button', text: `Hi ${name} 👋, how can I help you today?`, buttons: FB_MENU } } });
+  return fbButtons(env, psid, `Hi ${name} 👋, how can I help you today?`, FB_MENU, { foot: 'Reply with a number.' });
 }
 
 /* --- profile linking: a Messenger user's profile is the normal profiles row with device_id = 'fb:<psid>' --- */
@@ -2476,7 +2492,18 @@ const fbStateClear = (env, psid) => env.DB.prepare('DELETE FROM fb_state WHERE p
 
 const fbText = (env, psid, text, replies) => fbSend(env, psid, Object.assign({ text: String(text).slice(0, 1900) },
   replies && replies.length ? { quick_replies: replies.map(t => ({ content_type: 'text', title: t.slice(0, 20), payload: 'ANS:' + t.slice(0, 20) })) } : {}));
-const fbButtons = (env, psid, text, buttons) => fbSend(env, psid, { attachment: { type: 'template', payload: { template_type: 'button', text: String(text).slice(0, 640), buttons } } });
+/* Numbered replies. Button templates do not show on Facebook Lite or Data mode ("Message unavailable"), so every list of choices is sent as plain text,
+   "1: Apply Job", and what each number does is remembered for that person (menu:<psid>). A number typed later is turned back into the same
+   payload the button used to send, so every rule behind the buttons still applies. */
+async function fbButtons(env, psid, text, buttons, more) {
+  const list = (buttons || []).filter(b => b && b.type === 'postback');
+  const map = {};
+  list.forEach((b, i) => { map[String(i + 1)] = b.payload; });
+  await fbStateSet(env, 'menu:' + psid, { map, at: Date.now() });
+  const lines = list.map((b, i) => `${i + 1}: ${b.title}`).concat((more && more.lines) || []);
+  return fbText(env, psid, [String(text), lines.join('\n'), (more && more.foot) || ''].filter(Boolean).join('\n\n'));
+}
+const FB_DEFAULT_MENU = { '1': 'FIND_OPPS', '2': 'MY_PROFILE' };   // what 1 and 2 mean when no other menu is waiting
 const pbtn = (title, payload) => ({ type: 'postback', title, payload });
 
 function fbNext(st) {
@@ -2484,8 +2511,9 @@ function fbNext(st) {
   return st.Q[st.qi];
 }
 function fbAsk(env, psid, s, pre) {
-  const body = (pre ? pre + '\n\n' : '') + s.q + (s.ex ? '\n' + s.ex : '');
-  return fbText(env, psid, body, s.opts || (s.yn ? ['Yes', 'No'] : null));   // a few options show as quick replies above the typing bar
+  const choices = s.opts || (s.yn ? ['Yes', 'No'] : null);
+  const body = (pre ? pre + '\n\n' : '') + s.q + (s.ex ? '\n' + s.ex : '') + (choices ? '\n\n' + choices.map((o, i) => `${i + 1}: ${o}`).join('\n') : '');
+  return fbText(env, psid, body, choices);   // numbered in the text for every phone; also quick replies above the typing bar where they show
 }
 async function fbStartOnboarding(env, psid, pre) {
   const st = { flow: 'onboarding', Q: FB_STEPS.slice(), qi: -1, pjCur: {}, profile: { past_jobs: [] }, wi: 0 };
@@ -2498,10 +2526,12 @@ async function fbAnswer(env, ctx, psid, text, st) {
   const s = st.Q[st.qi]; let val = String(text || '').trim().slice(0, 500);
   if (!val) return fbAsk(env, psid, s);
   if (s.yn) {
+    if (/^[12]$/.test(val)) val = val === '1' ? 'Yes' : 'No';
     const y = /^(yes|y|yeah|yep|ndio|sure|i do|i have)\b/i.test(val), n = /^(no|n|nope|nah|hapana|none|i don'?t)\b/i.test(val);
     if (!y && !n) return fbAsk(env, psid, s, 'Please answer Yes or No 🙂');
     val = y ? 'Yes' : 'No';
   } else if (s.opts) {
+    if (/^\d$/.test(val) && s.opts[+val - 1]) val = s.opts[+val - 1];
     const o = s.opts.find(x => x.toLowerCase() === val.toLowerCase());
     if (!o) return fbAsk(env, psid, s, 'Please choose one from the options 👇');
     val = o;
@@ -2519,7 +2549,7 @@ async function fbAnswer(env, ctx, psid, text, st) {
   st.flow = 'review';
   st.profile.headline = st.profile.headline || st.profile.job_title || st.profile.course || '';
   await fbStateSet(env, psid, st);
-  return fbButtons(env, psid, `${FB_WARM[st.wi++ % FB_WARM.length]} Here is your career profile:\n\n${fbSummary(st.profile)}`, [pbtn('Submit Profile', 'SUBMIT_PROFILE')]);
+  return fbButtons(env, psid, `${FB_WARM[st.wi++ % FB_WARM.length]} Here is your career profile:\n\n${fbSummary(st.profile)}`, [pbtn('Submit Profile', 'SUBMIT_PROFILE'), pbtn('Edit Profile', 'EDIT_PROFILE')]);
 }
 
 function fbSummary(p) {
@@ -2651,7 +2681,7 @@ async function fbDayPaid(env, ctx, ref, outcome) {
   const claim = await env.DB.prepare('UPDATE payments SET fb_told = 1 WHERE reference = ? AND fb_told IS NULL').bind(ref).run();
   if (!claim.meta || !claim.meta.changes) return;   // already told
   const psid = String(row.device_id).slice(3);
-  if (outcome !== 'success') return fbButtons(env, psid, 'The payment was not completed 😔 Tap Pay Contribution to try again.', [pbtn('Pay Contribution', 'PAY_DAY')]);
+  if (outcome !== 'success') return fbButtons(env, psid, 'The payment was not completed 😔 Choose Pay Contribution to try again.', [pbtn('Pay Contribution', 'PAY_DAY')]);
   const d = await fbMatches(env, ctx, psid);
   if (!d || !(d.matches || []).length) return fbText(env, psid, 'Thank you 😊 Your contribution has been received. Your opportunities will appear here as soon as they are ready.\n\nChania AI');
   return fbShowMatches(env, psid, d);
@@ -2682,6 +2712,7 @@ async function fbSendMorning(env, psid, message) {
 
 async function fbMorning(env) {
   await env.DB.prepare('CREATE TABLE IF NOT EXISTS fb_seen (psid TEXT PRIMARY KEY, at INTEGER NOT NULL)').run();
+  await env.DB.prepare('CREATE TABLE IF NOT EXISTS fb_state (psid TEXT PRIMARY KEY, st TEXT, at INTEGER)').run();
   await ensureMatchCols(env);
   const now = Date.now();   // fixed for the whole run, so every page uses the same 24-hour window
   const pool = (await openEntryPool(env).catch(() => [])).length;   // open entry jobs fill the list up to the daily cap
@@ -2710,19 +2741,24 @@ async function fbMorningStep(env, m, inline) {
     ? await env.DB.prepare(`${select} AND s.psid IN (${list.map(() => '?').join(',')})`).bind(carry, window, ...list).all()
     : await env.DB.prepare(`${select} AND s.psid > ? ORDER BY s.psid LIMIT ?`).bind(carry, window, m.after || '', PAGE).all();
   const rows = results || [];
-  const failed = []; let sent = 0, slow = false, last = null;
+  const failed = []; const okPsids = []; let sent = 0, slow = false, last = null;
   for (let i = 0; i < rows.length && !slow; i += CONC) {
     const part = rows.slice(i, i + CONC);
     const outs = await Promise.all(part.map(async r => {
       const n = Math.min(r.n + pool, showCap(env));   // the same number the carousel will show
       if (!n) return { skip: true };
       const first = String(r.full_name || '').trim().split(/\s+/)[0] || 'there';
-      return fbSendMorning(env, r.psid, { attachment: { type: 'template', payload: { template_type: 'button',
-        text: `Good Morning ${first}, we have found ${n} ${n === 1 ? 'opportunity' : 'opportunities'} matching your career profile today. Take time to review and apply.`.slice(0, 640),
-        buttons: [pbtn('My Opportunities', 'FIND_OPPS')] } } });
+      const out = await fbSendMorning(env, r.psid, { text: `Good Morning ${first}, we have found ${n} ${n === 1 ? 'opportunity' : 'opportunities'} matching your career profile today. Take time to review and apply.\n\n1: My Opportunities` });
+      if (out.ok) okPsids.push(r.psid);
+      return out;
     }));
     outs.forEach((o, k) => { if (o.ok) sent++; else if (!o.skip && o.retry) failed.push(part[k].psid); if (o.rate) slow = true; });
     last = part[part.length - 1].psid;
+  }
+  if (okPsids.length) {   // 1 means My Opportunities for everyone who just got the message; one batched write for the whole page
+    const stamp = Date.now(), st1 = JSON.stringify({ map: { '1': 'FIND_OPPS' }, at: stamp });
+    try { await env.DB.batch(okPsids.map(p => env.DB.prepare('INSERT OR REPLACE INTO fb_state (psid, st, at) VALUES (?, ?, ?)').bind('menu:' + p, st1, stamp))); }
+    catch (e) { console.log('fb morning: menu write failed', String((e && e.message) || e)); }
   }
   const doneAll = !rows.length || last === rows[rows.length - 1].psid;   // false when Meta slowed us down part-way through the page
   const more = !list && (rows.length === PAGE || !doneAll);   // a full page (or an unfinished one) means more people may be waiting
@@ -2755,14 +2791,14 @@ async function fbShowMatches(env, psid, d) {
   if (!list.length) return fbText(env, psid, "Thank you for checking in 😊 I haven't found a new opportunity that matches your profile today, but please don't lose hope. New opportunities are posted every day, and I'm hunting them for you. I'll notify you as soon as I find one. Your opportunity is on its way!\n\nChania AI");
   await fbStateSet(env, 'car:' + psid, { at: Date.now() });
   await markShown(env, fbDev(psid), list.filter(m => !m.open_entry).map(m => m.id)).catch(() => {});   // shown today: the rest carry over to tomorrow
-  const cardImage = env.FB_CARD_IMAGE || `${env.WORKER_URL || ''}/banner.png`;   // served from ./public; FB_CARD_IMAGE can point elsewhere
-  await fbText(env, psid, 'Great 😊, I have found these opportunities for you today. Best of luck to you!\n\n\u2800');   // the invisible line gives the bubble more room above the cards
-  return fbSend(env, psid, { attachment: { type: 'template', payload: { template_type: 'generic', image_aspect_ratio: 'horizontal', elements: list.map(m => ({
-    image_url: cardImage,   // banner.png is wide, so the cards use the horizontal (1.91:1) ratio
-    title: fbTitle(m).slice(0, 80),
-    subtitle: [fbPct(m), m.unlocked ? m.company : '*****', fbCleanLoc(m.location), m.free ? 'Your free job' : ''].filter(Boolean).join(' • ').slice(0, 80),
-    buttons: [pbtn('View Job', 'JOB:' + m.id)],   // one button per card
-  })) } } });
+  const codes = {}, order = [];   // job numbers from 8 (8-17 for the 10 shown a day), kept per person: typing one opens that job from anywhere in the chat
+  const lines = list.map((m, i) => {
+    const code = String(8 + i); codes[code] = String(m.id); order.push(String(m.id));
+    const sub = [fbPct(m), m.unlocked ? m.company : '*****', fbCleanLoc(m.location), m.free ? 'Your free job' : ''].filter(Boolean).join(' • ');
+    return `${code}: ${fbTitle(m)}\n      ${sub}`;
+  });
+  await fbStateSet(env, 'jobs:' + psid, { codes, order, cur: null, at: Date.now() });
+  return fbText(env, psid, 'Great 😊, I have found these opportunities for you today. Best of luck to you!\n\n' + lines.join('\n\n') + '\n\nType the job number to view full details.');
 }
 
 // Same order as the PWA job screen: match score and salary, title and company, the description sections, then Apply ("Why this job matches you" is left out on Messenger).
@@ -2793,7 +2829,7 @@ async function fbJobDetails(env, ctx, psid, jobId) {
   await fbAction(env, psid, 'typing_on');
   const d = await fbMatches(env, ctx, psid);
   const m = fbFind(d, jobId);
-  if (!m) return fbText(env, psid, 'That opportunity is no longer available. Tap My Opportunities to see the latest ones 😊');
+  if (!m) return fbText(env, psid, 'That opportunity is no longer available. Type My Opportunities to see the latest ones 😊');
   const ins = m.insight || null, sal = fbSalary(ins);
   const where = [m.unlocked ? m.company : '*****', fbCleanLoc(m.location).split(',')[0].trim()].filter(Boolean).join('  •  ');   // town only, e.g. "Thika"
   const scoreLine = m.open_entry ? 'Job type: Open, entry level' : `Match score: ${Math.round((m.score || 0) * 100)}%`;
@@ -2806,7 +2842,13 @@ async function fbJobDetails(env, ctx, psid, jobId) {
     for (const sec of ins.sections) blocks.push(fbBox(sec.title || 'About the job') + '\n\n' + (sec.items ? sec.items.map(i => fbTick(sec.title) + i).join('\n') : (sec.paragraphs || []).join('\n\n')));
   } else blocks.push(fbBox('About the job') + '\n\n' + (clean(m.description || '') || 'No description provided.').slice(0, 1500));
   for (const c of fbChunks(blocks.join('\n\n'))) await fbText(env, psid, c);
-  return fbButtons(env, psid, 'Ready to apply?', [pbtn('Apply Job', 'APPLY:' + m.id)]);
+  const js = await fbStateGet(env, 'jobs:' + psid);   // where this job sits in today's list, so 00 can move to the next one
+  let nextId = null;
+  if (js && Array.isArray(js.order)) {
+    const at = js.order.indexOf(String(m.id));
+    if (at >= 0) { js.cur = String(m.id); nextId = js.order[at + 1] || null; await fbStateSet(env, 'jobs:' + psid, js); }
+  }
+  return fbButtons(env, psid, 'Ready to apply?', [pbtn('Apply Job', 'APPLY:' + m.id)], { lines: nextId ? ['00: Next job'] : [] });
 }
 
 /* ---------- Minimal PDF writer: text only, standard Helvetica fonts, so a CV can be sent as a file ---------- */
@@ -3203,11 +3245,11 @@ async function fbApply(env, ctx, psid, jobId) {
   await fbAction(env, psid, 'typing_on');
   const d = await fbMatches(env, ctx, psid);
   const m = fbFind(d, jobId);
-  if (!m) return fbText(env, psid, 'That opportunity is no longer available. Tap My Opportunities to see the latest ones 😊');
+  if (!m) return fbText(env, psid, 'That opportunity is no longer available. Type My Opportunities to see the latest ones 😊');
   await fbText(env, psid, `Great 😊, I am preparing your CV and cover letter for ${m.title}. This takes a few seconds.`);
   let docs = null;
   try { const r = await fbOwn(env, '/generate-docs', 'POST', { deviceId: fbDev(psid), jobId: String(m.id) }); if (r.ok) docs = (await r.json()).docs; } catch (e) { console.error('messenger generate-docs failed', String((e && e.message) || e)); }
-  if (!docs) return fbText(env, psid, 'I could not prepare your documents right now. Please tap Apply Job again in a moment 🙏');
+  if (!docs) return fbText(env, psid, 'I could not prepare your documents right now. Please try Apply Job again in a moment 🙏');
   await fbOwn(env, '/apply', 'POST', { deviceId: fbDev(psid), jobId: String(m.id), status: 'pending' }).catch(() => {});
   const cvName = fbDocName(m, 'cv'), coverName = fbDocName(m, 'cover'), c = docs.cover || {};
   const pal = fbPalette(), lay = Math.floor((docs.at || Date.now()) / 1000) % FB_LAYOUTS;   // one of 8 layouts and one colour family for the pair; the layout stays the same while the saved docs do
@@ -3215,9 +3257,8 @@ async function fbApply(env, ctx, psid, jobId) {
   await fbSendFile(env, psid, fbCoverPdf(docs, pal, lay), coverName);
   if (m.apply_url) {
     // jobs with an apply link: the PWA shows this "ready to complete" preview and sends the person to the employer's portal
-    return fbSend(env, psid, { attachment: { type: 'template', payload: { template_type: 'button',
-      text: `${fbBold('You are now ready to complete the application.')}\n\nWhen you tap the button below you will be redirected to the employer's portal and complete the application.\n\nWe wish you success. Good luck! 👊`,
-      buttons: [{ type: 'web_url', title: 'Complete Application', url: m.apply_url }] } } });
+    return fbButtons(env, psid, `${fbBold('You are now ready to complete the application.')}\n\nWhen you reply with the number below you will be redirected to the employer's portal and complete the application.\n\nWe wish you success. Good luck! 👊`,
+      [pbtn('Complete Application', 'LINK:' + m.id)]);
   }
   // jobs without a link: the PWA's email preview, with the same subject and body
   await fbText(env, psid, [fbHead('Application message'), '', `Subject: Application: ${m.title} – ${docs.name || 'Applicant'}`, '',
@@ -3238,14 +3279,43 @@ async function fbMyProfile(env, ctx, psid, st) {
   return fbButtons(env, psid, 'Here is your career profile:\n\n' + fbSummary(p), [pbtn('My Opportunities', 'FIND_OPPS'), pbtn('Edit Profile', 'EDIT_PROFILE')]);
 }
 
+// A typed number becomes the payload a button used to send: 8 and up open that job, 00 moves to the next job, other single digits pick from the last menu.
+async function fbNumberPayload(env, psid, t) {
+  const now = Date.now();
+  if (t.length === 2 || t === '8' || t === '9') {   // 8 and 9 are job numbers too
+    const js = await fbStateGet(env, 'jobs:' + psid);
+    if (!js || !js.codes || now - js.at > 48 * 3600000) return null;
+    if (t === '00') {
+      const at = js.cur ? js.order.indexOf(js.cur) : -1, next = js.order[at + 1];
+      return next ? 'JOB:' + next : 'JOB_LAST';
+    }
+    return js.codes[t] ? 'JOB:' + js.codes[t] : 'JOB_NONE:' + t;
+  }
+  const mn = await fbStateGet(env, 'menu:' + psid);
+  const map = mn && mn.map && now - mn.at < 12 * 3600000 ? mn.map : FB_DEFAULT_MENU;
+  return map[t] || null;
+}
+
+// "Complete Application": the employer's link, sent as plain text so it can be tapped on any phone.
+async function fbLink(env, ctx, psid, jobId) {
+  const d = await fbMatches(env, ctx, psid);
+  const m = fbFind(d, jobId);
+  if (!m || !m.apply_url) return fbText(env, psid, 'That job link is no longer available. Type My Opportunities to see the latest ones 😊');
+  return fbText(env, psid, `Opening the job listing:\n${m.apply_url}`);
+}
+
 async function fbHandleEvent(env, ctx, ev) {
   const psid = ev.sender && ev.sender.id;
   if (!psid) return;
-  const text = ev.message && ev.message.text;
-  const payload = ev.postback ? ev.postback.payload : (ev.message && ev.message.quick_reply ? ev.message.quick_reply.payload : null);
+  let text = ev.message && ev.message.text;
+  let payload = ev.postback ? ev.postback.payload : (ev.message && ev.message.quick_reply ? ev.message.quick_reply.payload : null);
   const st = await fbStateGet(env, psid);
   await env.DB.prepare('CREATE TABLE IF NOT EXISTS fb_seen (psid TEXT PRIMARY KEY, at INTEGER NOT NULL)').run();
   await env.DB.prepare('INSERT OR REPLACE INTO fb_seen (psid, at) VALUES (?, ?)').bind(psid, Date.now()).run();   // opens Messenger's 24-hour window for the morning message
+  if (!payload && text && /^\d{1,2}$/.test(text.trim()) && !(st && (st.flow === 'onboarding' || st.flow === 'payphone'))) {   // a typed number: a job number, 00 for the next job, or a choice from the last menu (profile answers keep priority)
+    const p = await fbNumberPayload(env, psid, text.trim());
+    if (p) { payload = p; text = null; }
+  }
   if (payload === 'FIND_OPPS') return fbFindOpps(env, ctx, psid, st);
   if (payload === 'PAY_DAY') return fbPayDay(env, ctx, psid);
   if (st && st.flow === 'payphone' && text) return kePhone(text) ? fbPayDay(env, ctx, psid, text) : fbText(env, psid, 'That number does not look right. Please type a Safaricom number, eg. 0712 345 678');
@@ -3256,8 +3326,11 @@ async function fbHandleEvent(env, ctx, ev) {
   if (payload && payload.startsWith('JOB:')) return fbJobDetails(env, ctx, psid, payload.slice(4));
   if (payload && payload.startsWith('APPLY:')) return fbApply(env, ctx, psid, payload.slice(6));
   if (payload && payload.startsWith('APPLIED:')) return fbApplied(env, psid, payload.slice(8));
+  if (payload && payload.startsWith('LINK:')) return fbLink(env, ctx, psid, payload.slice(5));
+  if (payload === 'JOB_LAST') return fbText(env, psid, 'That was the last job for today. Type a job number to open any of them again.');
+  if (payload && payload.startsWith('JOB_NONE:')) return fbText(env, psid, `I couldn't find job ${payload.slice(9)}. Type My Opportunities to see today's list 😊`);
   if (st && st.flow === 'onboarding' && text) return fbAnswer(env, ctx, psid, text, st);
-  if (st && st.flow === 'review' && text) return /submit|confirm|done|yes/i.test(text) ? fbSubmit(env, ctx, psid, st) : fbButtons(env, psid, 'Tap Submit Profile when you are happy with your details 😊', [pbtn('Submit Profile', 'SUBMIT_PROFILE')]);
+  if (st && st.flow === 'review' && text) return /submit|confirm|done|yes/i.test(text) ? fbSubmit(env, ctx, psid, st) : fbButtons(env, psid, 'Choose Submit Profile when you are happy with your details 😊', [pbtn('Submit Profile', 'SUBMIT_PROFILE'), pbtn('Edit Profile', 'EDIT_PROFILE')]);
   if (text && !payload && !(st && st.flow && st.flow !== 'chat')) {   // typed fallbacks for the two menu buttons, in case a client does not send button taps
     const t = text.trim().toLowerCase().replace(/[^a-z ]/g, '').trim();
     if (/^(my )?opportunit(y|ies)$|^(find )?(me )?(jobs|opportunities)$/.test(t)) return fbFindOpps(env, ctx, psid, st);
