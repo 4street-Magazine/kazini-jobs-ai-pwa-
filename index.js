@@ -576,6 +576,12 @@ async function handleQueueMessage(env, m) {
     return;
   }
   if (m.t === 'prune') { await pruneExpired(env); return; }
+  if (m.t === 'fbmorning' || m.t === 'fbretry') { await fbMorningStep(env, m); return; }   // Messenger Good Morning, one page at a time
+  if (m.t === 'notify') {   // SMS alerts, one page at a time; a full page queues the next
+    const r = await notifyPending(env, m.after || 0, num(env.NOTIFY_PAGE, 15));
+    if (r && r.full) await env.MATCH_QUEUE.send({ t: 'notify', after: r.last });
+    return;
+  }
   if (m.t === 'warm') {   // prepare descriptions and salaries a few jobs at a time; a full batch means more may be waiting
     const batch = num(env.WARM_BATCH, 8), r = await warmInsights(env, batch);
     console.log('warm insights', JSON.stringify(r));
@@ -661,7 +667,7 @@ async function pushToProfile(env, profileId, n) {   // true when at least one de
   return reached;
 }
 
-async function notifyPending(env) {
+async function notifyPending(env, after = 0, limit = 200) {   // after/limit page through the people to tell (profile id order), so the queue can walk all of them
   if (discoverWindow(env, Date.now()).working) return;   // matches are released at the end of the working window; people are told then (NOTIFY_CRON)
   await ensurePushTable(env);
   const { results } = await env.DB.prepare(`
@@ -669,7 +675,7 @@ async function notifyPending(env) {
            (SELECT j.title || ' at ' || COALESCE(j.company, '') FROM matches m2 JOIN jobs j ON j.id = m2.job_id
              WHERE m2.profile_id = p.id AND m2.notified = 0 ORDER BY m2.score DESC LIMIT 1) AS top
     FROM matches m JOIN profiles p ON p.id = m.profile_id
-    WHERE m.notified = 0 AND (p.phone != '' OR EXISTS (SELECT 1 FROM push_tokens t WHERE t.profile_id = p.id)) GROUP BY p.id LIMIT 200`).all();
+    WHERE m.notified = 0 AND p.id > ? AND (p.phone != '' OR EXISTS (SELECT 1 FROM push_tokens t WHERE t.profile_id = p.id)) GROUP BY p.id ORDER BY p.id LIMIT ?`).bind(after, limit).all();
   for (const r of results) {
     const first = (r.full_name || '').split(' ')[0] || 'there';
     const n = Math.min(r.n, matchCap(env));   // never report more than the per-profile cap
@@ -682,6 +688,7 @@ async function notifyPending(env) {
     }
     if (done) await env.DB.prepare('UPDATE matches SET notified = 1 WHERE profile_id = ?').bind(r.pid).run();
   }
+  return { last: results.length ? results[results.length - 1].pid : after, full: results.length === limit };
 }
 
 /* ---------- Job description layout: arranged into readable sections by Workers AI, saved once in D1 ---------- */
@@ -2652,25 +2659,78 @@ async function fbDayPaid(env, ctx, ref, outcome) {
 
 // The morning message, sent with the 04:00 release (NOTIFY_CRON). Messenger only allows a business to message someone within 24 hours of their last message or tap,
 // so it goes to people who used the bot in the last 24 hours; everyone else still gets their push or SMS from notifyPending.
+/* ---------- 04:00 Messenger "Good Morning", sent in small pages through the queue so there is no ceiling ----------
+   Each page is one queue message: a few dozen people, sent a handful at a time. A full page queues the next one after the last person it
+   handled, so 50 or 50,000 active users go through the same code. If Meta says "slow down", the rest waits a minute and carries on, and anyone
+   whose send failed for a temporary reason is tried again a few times. Page size and speed can be changed in Cloudflare variables:
+   FB_MORNING_PAGE (people per page, default 40), FB_MORNING_CONC (sent at the same time, default 8). */
+const FB_RATE_CODES = new Set([4, 17, 32, 613, 80006]);   // Graph API "too many calls" error codes
+async function fbSendMorning(env, psid, message) {
+  try {
+    const res = await fetch(graphUrl(env, 'me/messages') + `?access_token=${encodeURIComponent(env.MESSENGER_PAGE_TOKEN || '')}`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ recipient: { id: psid }, messaging_type: 'RESPONSE', message }),
+    });
+    if (res.ok) return { ok: true };
+    const txt = await res.text(); let code = 0;
+    try { code = Number(((JSON.parse(txt) || {}).error || {}).code) || 0; } catch (e) { /* not JSON */ }
+    console.error('fb morning send failed', res.status, txt.slice(0, 200));
+    const rate = res.status === 429 || FB_RATE_CODES.has(code);
+    return { ok: false, rate, retry: rate || res.status >= 500 };   // other errors (for example the 24-hour window closed) will not get better by waiting
+  } catch (e) { return { ok: false, rate: false, retry: true }; }   // network hiccup: try again later
+}
+
 async function fbMorning(env) {
   await env.DB.prepare('CREATE TABLE IF NOT EXISTS fb_seen (psid TEXT PRIMARY KEY, at INTEGER NOT NULL)').run();
   await ensureMatchCols(env);
-  const now = Date.now();
-  const { results } = await env.DB.prepare(`
-    SELECT s.psid, p.full_name, (SELECT COUNT(*) FROM matches m WHERE m.profile_id = p.id AND m.shown_at IS NULL AND m.created_at > ?3
+  const now = Date.now();   // fixed for the whole run, so every page uses the same 24-hour window
+  const pool = (await openEntryPool(env).catch(() => [])).length;   // open entry jobs fill the list up to the daily cap
+  if (env.MATCH_QUEUE) { await env.MATCH_QUEUE.send({ t: 'fbmorning', after: '', now, pool }); console.log('fb morning: queued'); return; }
+  let after = '', total = 0;   // no queue bound: walk the pages here, up to FB_MORNING_INLINE people
+  const cap = num(env.FB_MORNING_INLINE, 400);
+  while (total < cap) {
+    const r = await fbMorningStep(env, { after, now, pool }, true);
+    total += r.count;
+    if (!r.next) break;
+    after = r.next;
+  }
+}
+
+// One page (or one retry list). Returns { count, next } where next is the person to continue after, or '' when everyone has been handled.
+async function fbMorningStep(env, m, inline) {
+  const PAGE = num(env.FB_MORNING_PAGE, 40), CONC = num(env.FB_MORNING_CONC, 8);
+  const now = m.now || Date.now(), pool = m.pool || 0, tries = m.tries || 0;
+  const list = m.t === 'fbretry' ? (m.psids || []).slice(0, 200) : null;
+  const select = `SELECT s.psid, p.full_name, (SELECT COUNT(*) FROM matches m WHERE m.profile_id = p.id AND m.shown_at IS NULL AND m.created_at > ?
       AND NOT EXISTS (SELECT 1 FROM applications a WHERE a.profile_id = p.id AND a.job_id = m.job_id)) AS n
     FROM fb_seen s JOIN profiles p ON p.device_id = 'fb:' || s.psid
-    WHERE s.at > ?2 AND p.status = 'submitted' LIMIT 500`).bind(now - DAY_MS, now - DAY_MS + 60000, now - carryMs(env)).all();   // 1 minute spare so the window is still open when the message lands (someone who tapped at 04:02 yesterday still gets today's)
-  const pool = (await openEntryPool(env).catch(() => [])).length;   // open entry jobs fill the list up to the daily cap
-  let sent = 0;
-  for (const r of results || []) {
-    const n = Math.min(r.n + pool, showCap(env));   // the same number the carousel will show
-    if (!n) continue;
-    const first = String(r.full_name || '').trim().split(/\s+/)[0] || 'there';
-    const ok = await fbButtons(env, r.psid, `Good Morning ${first}, we have found ${n} ${n === 1 ? 'opportunity' : 'opportunities'} matching your career profile today. Take time to review and apply.`, [pbtn('My Opportunities', 'FIND_OPPS')]);
-    if (ok) sent++;
+    WHERE s.at > ? AND p.status = 'submitted'`;   // the extra minute keeps the 24-hour window open while the message lands
+  const carry = now - carryMs(env), window = now - DAY_MS + 60000;
+  const { results } = list
+    ? await env.DB.prepare(`${select} AND s.psid IN (${list.map(() => '?').join(',')})`).bind(carry, window, ...list).all()
+    : await env.DB.prepare(`${select} AND s.psid > ? ORDER BY s.psid LIMIT ?`).bind(carry, window, m.after || '', PAGE).all();
+  const rows = results || [];
+  const failed = []; let sent = 0, slow = false, last = null;
+  for (let i = 0; i < rows.length && !slow; i += CONC) {
+    const part = rows.slice(i, i + CONC);
+    const outs = await Promise.all(part.map(async r => {
+      const n = Math.min(r.n + pool, showCap(env));   // the same number the carousel will show
+      if (!n) return { skip: true };
+      const first = String(r.full_name || '').trim().split(/\s+/)[0] || 'there';
+      return fbSendMorning(env, r.psid, { attachment: { type: 'template', payload: { template_type: 'button',
+        text: `Good Morning ${first}, we have found ${n} ${n === 1 ? 'opportunity' : 'opportunities'} matching your career profile today. Take time to review and apply.`.slice(0, 640),
+        buttons: [pbtn('My Opportunities', 'FIND_OPPS')] } } });
+    }));
+    outs.forEach((o, k) => { if (o.ok) sent++; else if (!o.skip && o.retry) failed.push(part[k].psid); if (o.rate) slow = true; });
+    last = part[part.length - 1].psid;
   }
-  console.log('fb morning: sent', sent, 'of', (results || []).length);
+  const doneAll = !rows.length || last === rows[rows.length - 1].psid;   // false when Meta slowed us down part-way through the page
+  const more = !list && (rows.length === PAGE || !doneAll);   // a full page (or an unfinished one) means more people may be waiting
+  console.log('fb morning page: sent', sent, 'of', rows.length, failed.length ? `, ${failed.length} to retry` : '', slow ? ', Meta asked us to slow down' : '');
+  if (inline) return { count: rows.length, next: more && !slow ? last : '' };
+  if (failed.length && tries < 3) await env.MATCH_QUEUE.send({ t: 'fbretry', psids: failed, now, pool, tries: tries + 1 }, { delaySeconds: 60 * (tries + 1) });
+  if (more) await env.MATCH_QUEUE.send({ t: 'fbmorning', after: last, now, pool }, { delaySeconds: slow ? 60 : 0 });
+  return { count: rows.length, next: more ? last : '' };
 }
 
 const FB_LINE = '━━━━━━━━━━━━━━';
@@ -3570,7 +3630,7 @@ const worker = {
     }
   },
   async scheduled(evt, env, ctx) {
-    if (evt && evt.cron === NOTIFY_CRON) { ctx.waitUntil(Promise.all([notifyPending(env), fbMorning(env).catch(e => console.log('fb morning failed', String((e && e.message) || e)))])); return; }
+    if (evt && evt.cron === NOTIFY_CRON) { ctx.waitUntil(Promise.all([env.MATCH_QUEUE ? env.MATCH_QUEUE.send({ t: 'notify', after: 0 }) : notifyPending(env), fbMorning(env).catch(e => console.log('fb morning failed', String((e && e.message) || e)))])); return; }
     if (evt && evt.cron === SWEEP_CRON) {
       ctx.waitUntil(env.MATCH_QUEUE ? startFullMatch(env, false) : sweepProfiles(env, Math.min(Math.max(parseInt(env.SWEEP_BATCH || '25', 10) || 25, 1), 40)));   // without the queue: old one-chunk sweep
       return;
