@@ -3708,6 +3708,13 @@ async function fbHandleEvent(env, ctx, ev) {
   }
   if (text && !payload && !(st && st.flow && st.flow !== 'chat') && FB_THANKS.test(text.trim())) return fbFollowUp(env, psid, "You're welcome! 😊 Good luck. What would you like to do next?");
   if (text && !payload && !(st && st.flow && st.flow !== 'chat') && !FB_GREETING.test(text.trim())) return fbChat(env, psid, text, st);   // a question: answered by Gemini (Workers AI if Gemini fails), like the PWA chat
+  if (!text && st && (ev.message || ev.postback)) {   // a thumbs-up, sticker, photo or old button in the middle of a flow: ask the same thing again, never leave the flow
+    const cur = st.Q && st.Q[st.qi];
+    if (st.flow === 'onboarding' && cur) return fbAsk(env, psid, cur, 'Please answer the question below 🙂');
+    if (st.flow === 'edit' && cur) return fbEditAsk(env, psid, st, cur);
+    if (st.flow === 'review') return fbButtons(env, psid, 'Choose Submit Profile when you are happy with your details 😊', [pbtn('Submit Profile', 'SUBMIT_PROFILE'), pbtn('Edit Profile', 'EDIT_PROFILE')]);
+    if (st.flow === 'payphone') return fbText(env, psid, 'Please type your Safaricom number, eg. 0712 345 678');
+  }
   if (payload === 'GET_STARTED' || (text && FB_GREETING.test(text.trim()))) return fbWelcome(env, psid);
   if (ev.message || ev.postback) return fbFollowUp(env, psid, 'Please reply with a number from the options below 😊');   // a sticker, a photo, a thumbs-up or an old button: the waiting options again
 }
