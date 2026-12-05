@@ -2652,6 +2652,40 @@ function fbAsk(env, psid, s, pre) {
   const body = (pre ? pre + '\n\n' : '') + s.q + (s.ex ? '\n' + s.ex : '') + (choices ? '\n\n' + choices.map((o, i) => `${i + 1}: ${o}`).join('\n') + '\n\nReply with a number.' : '');
   return fbText(env, psid, body, choices);   // numbered in the text for every phone; also quick replies above the typing bar where they show
 }
+/* ---------- AI understanding of typed answers. The fixed rules run first; the AI only steps in when they cannot understand the reply. ----------
+   It can turn "ndio nina cheti" into Yes, "diploma" into the right option, "two years" into 2, and when the person asks a question
+   instead of answering, the question is answered and the same profile question is asked again. */
+const FB_QLIKE = /\?\s*$|^(what|how|why|when|where|who|which|naweza|nawezaje|nini)\b/i;
+function fbStepKind(s) { return s.yn ? 'yn' : s.opts ? 'opts' : s.k === 'years_experience' ? 'years' : s.k === 'phone' ? 'phone' : 'free'; }
+async function fbSmart(env, psid, s, val, reask, msg) {
+  const kind = fbStepKind(s), opts = s.yn ? ['Yes', 'No'] : (s.opts || null);
+  let j = null;
+  if (!isOffTopic(val) && val.length <= 300) {
+    const rule = { opts: 'value must be exactly one of: ' + (opts || []).join(' | '), yn: 'value must be exactly Yes or No', years: 'value is the number of years as digits only, for example 2 or 0.5', phone: 'value is the phone number, digits only', free: 'value is the reply unchanged' }[kind];
+    const sys = 'You read one reply typed by a job seeker in Kenya on a Messenger chat that builds their career profile. The reply may be in English, Swahili or Sheng and may have typos. '
+      + 'Decide whether the reply answers the question, or is a different question or comment. Reply with JSON only, no other text: {"type":"answer"|"question"|"unclear","value":"..."}. '
+      + 'Use "answer" only when the reply clearly answers the question; ' + rule + '. Use "question" when the person asks something or talks about something else. Use "unclear" when you cannot tell. Never guess.';
+    try {
+      const out = String(await chatLLM(env, sys, [{ role: 'user', content: `Question asked: ${s.q}\nReply: ${val}` }]) || '');
+      const a = out.indexOf('{'), b = out.lastIndexOf('}');
+      if (a >= 0 && b > a) j = JSON.parse(out.slice(a, b + 1));
+    } catch (e) { console.log('answer check failed:', String((e && e.message) || e)); }
+  } else if (isOffTopic(val)) j = { type: 'question' };
+  if (j && j.type === 'answer') {
+    const v = String(j.value == null ? '' : j.value).trim();
+    if (kind === 'free') return { value: val };
+    if (opts) { const o = opts.find(x => x.toLowerCase() === v.toLowerCase()); if (o) return { value: o }; }
+    else if (kind === 'years') { const n = parseFloat(v); if (n >= 0 && n <= 60) return { value: String(n) }; }
+    else if (kind === 'phone') { if (normalisePhone(v)) return { value: v }; }
+  }
+  if (j && j.type === 'question') {
+    let reply = '';
+    try { reply = isOffTopic(val) ? offTopicReply(val) : tidyReply(await chatLLM(env, chatSystem(env, null, 'messenger'), [{ role: 'user', content: val }])); } catch (e) { /* re-ask below */ }
+    if (reply) { await fbText(env, psid, reply); return { resp: reask('Now, back to your profile 🙂') }; }
+  }
+  return { resp: reask(msg) };
+}
+const FB_SMART_FREE = (s, val) => FB_QLIKE.test(val) && fbStepKind(s) === 'free';
 async function fbStartOnboarding(env, psid, pre) {
   const st = { flow: 'onboarding', Q: FB_STEPS.slice(), qi: -1, pjCur: {}, profile: { past_jobs: [] }, wi: 0 };
   const s = fbNext(st);
@@ -2665,18 +2699,19 @@ async function fbAnswer(env, ctx, psid, text, st) {
   if (s.yn) {
     if (/^[12]$/.test(val)) val = val === '1' ? 'Yes' : 'No';
     const y = /^(yes|y|yeah|yep|ndio|sure|i do|i have)\b/i.test(val), n = /^(no|n|nope|nah|hapana|none|i don'?t)\b/i.test(val);
-    if (!y && !n) return fbAsk(env, psid, s, 'Please answer Yes or No 🙂');
-    val = y ? 'Yes' : 'No';
+    if (!y && !n) { const r = await fbSmart(env, psid, s, val, pre => fbAsk(env, psid, s, pre), 'Please answer Yes or No 🙂'); if (r.resp) return r.resp; val = r.value; }
+    else val = y ? 'Yes' : 'No';
   } else if (s.opts) {
     if (/^\d$/.test(val) && s.opts[+val - 1]) val = s.opts[+val - 1];
-    const o = s.opts.find(x => x.toLowerCase() === val.toLowerCase());
-    if (!o) return fbAsk(env, psid, s, 'Please choose one from the options 👇');
+    let o = s.opts.find(x => x.toLowerCase() === val.toLowerCase());
+    if (!o) { const r = await fbSmart(env, psid, s, val, pre => fbAsk(env, psid, s, pre), 'Please choose one from the options 👇'); if (r.resp) return r.resp; o = r.value; }
     val = o;
   } else if (s.k === 'phone') {
-    if (!normalisePhone(val)) return fbAsk(env, psid, s, 'That number does not look right. Please send a Kenyan number 🙂');
+    if (!normalisePhone(val)) { const r = await fbSmart(env, psid, s, val, pre => fbAsk(env, psid, s, pre), 'That number does not look right. Please send a Kenyan number 🙂'); if (r.resp) return r.resp; val = r.value; }
   } else if (s.k === 'years_experience') {
-    if (!(parseFloat(val) >= 0)) return fbAsk(env, psid, s, 'Please send the number of years, for example 3 🙂');
+    if (!(parseFloat(val) >= 0)) { const r = await fbSmart(env, psid, s, val, pre => fbAsk(env, psid, s, pre), 'Please send the number of years, for example 3 🙂'); if (r.resp) return r.resp; val = r.value; }
   }
+  if (FB_SMART_FREE(s, val)) { const r = await fbSmart(env, psid, s, val, pre => fbAsk(env, psid, s, pre), 'Please type your answer 🙂'); if (r.resp) return r.resp; }
   if (s.pj) { st.pjCur[s.k] = val; if (s.k === 'period') { st.profile.past_jobs.push(st.pjCur); st.pjCur = {}; } }
   else if (!s.more) st.profile[s.k] = val;
   if (val === 'Yes' && (s.k === 'past_any' || s.more)) st.Q.splice(st.qi + 1, 0, ...FB_PJ);
@@ -3569,18 +3604,19 @@ async function fbEditAnswer(env, ctx, psid, text, st) {
   } else if (s.yn) {
     if (/^[12]$/.test(val)) val = val === '1' ? 'Yes' : 'No';
     const y = /^(yes|y|yeah|yep|ndio|sure|i do|i have)\b/i.test(val), n = /^(no|n|nope|nah|hapana|none|i don'?t)\b/i.test(val);
-    if (!y && !n) return fbEditAsk(env, psid, st, s, 'Please answer Yes or No 🙂');
-    val = y ? 'Yes' : 'No';
+    if (!y && !n) { const r = await fbSmart(env, psid, s, val, pre => fbEditAsk(env, psid, st, s, pre), 'Please answer Yes or No 🙂'); if (r.resp) return r.resp; val = r.value; }
+    else val = y ? 'Yes' : 'No';
   } else if (s.opts) {
     if (/^\d$/.test(val) && s.opts[+val - 1]) val = s.opts[+val - 1];
-    const o = s.opts.find(x => x.toLowerCase() === val.toLowerCase());
-    if (!o) return fbEditAsk(env, psid, st, s, 'Please choose one from the options 👇');
+    let o = s.opts.find(x => x.toLowerCase() === val.toLowerCase());
+    if (!o) { const r = await fbSmart(env, psid, s, val, pre => fbEditAsk(env, psid, st, s, pre), 'Please choose one from the options 👇'); if (r.resp) return r.resp; o = r.value; }
     val = o;
   } else if (s.k === 'phone') {
-    if (!normalisePhone(val)) return fbEditAsk(env, psid, st, s, 'That number does not look right. Please send a Kenyan number 🙂');
+    if (!normalisePhone(val)) { const r = await fbSmart(env, psid, s, val, pre => fbEditAsk(env, psid, st, s, pre), 'That number does not look right. Please send a Kenyan number 🙂'); if (r.resp) return r.resp; val = r.value; }
   } else if (s.k === 'years_experience') {
-    if (!(parseFloat(val) >= 0)) return fbEditAsk(env, psid, st, s, 'Please send the number of years, for example 3 🙂');
+    if (!(parseFloat(val) >= 0)) { const r = await fbSmart(env, psid, s, val, pre => fbEditAsk(env, psid, st, s, pre), 'Please send the number of years, for example 3 🙂'); if (r.resp) return r.resp; val = r.value; }
   }
+  if (val !== null && FB_SMART_FREE(s, val)) { const r = await fbSmart(env, psid, s, val, pre => fbEditAsk(env, psid, st, s, pre), 'Please type your answer 🙂'); if (r.resp) return r.resp; }
   const p = st.profile;
   if (val !== null) {
     if (s.pj) { st.pjCur[s.k] = val; if (s.k === 'period') { p.past_jobs.push(st.pjCur); st.pjCur = {}; } st.changed = true; }
