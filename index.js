@@ -577,6 +577,8 @@ async function handleQueueMessage(env, m) {
     return;
   }
   if (m.t === 'prune') { await pruneExpired(env); return; }
+  if (m.t === 'fbnudge1') { await fbNudgeOne(env, m); return; }   // one person's reminder check
+  if (m.t === 'fbnudge') { await fbNudgeStep(env, m); return; }   // profile reminders, one page at a time
   if (m.t === 'fbmorning' || m.t === 'fbretry') { await fbMorningStep(env, m); return; }   // Messenger Good Morning, one page at a time
   if (m.t === 'notify') {   // SMS alerts, one page at a time; a full page queues the next
     const r = await notifyPending(env, m.after || 0, num(env.NOTIFY_PAGE, 15));
@@ -2527,7 +2529,7 @@ async function fbWelcome(env, psid) {
 
 /* --- profile linking: a Messenger user's profile is the normal profiles row with device_id = 'fb:<psid>' --- */
 const fbDev = psid => 'fb:' + psid;
-const FB_WARM = ['Great 😊', 'Nice one 👌', 'Perfect! 🔥', 'Wonderful! 😊', 'Safi kabisa 👊', 'Wazi! 😎', 'Kabisa 👊', 'Sawa sawa 👌'];
+const FB_WARM = ['Thank you 😊', 'Noted, thank you 🙏', 'Great, thank you.', 'Thanks for sharing that 😊', 'Perfect, thank you.', 'Got it, thank you 🙏'];
 const FB_WHEN = { we: p => p.work_experience === 'Yes', cw: p => p.currently_working === 'Yes', proj: p => p.projects === 'Yes' };
 // Same questions, order and conditions as the PWA onboarding (STEPS / PJ in indexbest.html).
 const FB_STEPS = [
@@ -2628,7 +2630,7 @@ async function fbButtons(env, psid, text, buttons, more) {
   const list = (buttons || []).filter(b => b && b.type === 'postback');
   const map = {};
   list.forEach((b, i) => { map[String(i + 1)] = b.payload; });
-  await fbStateSet(env, 'menu:' + psid, { map, at: Date.now(), list: list.map(b => [b.title, b.payload]), extra: (more && more.lines) || [] });
+  await fbStateSet(env, 'menu:' + psid, { map, at: Date.now(), list: list.map(b => [b.title, b.payload]), extra: (more && more.lines) || [], nudge: !!(more && more.nudge) });
   const lines = list.map((b, i) => `${i + 1}: ${b.title}`).concat((more && more.lines) || []);
   return fbText(env, psid, [String(text), lines.join('\n'), (more && more.foot) || (lines.length ? 'Reply with a number.' : '')].filter(Boolean).join('\n\n'));
 }
@@ -2655,25 +2657,30 @@ function fbAsk(env, psid, s, pre) {
 /* ---------- AI understanding of typed answers. The fixed rules run first; the AI only steps in when they cannot understand the reply. ----------
    It can turn "ndio nina cheti" into Yes, "diploma" into the right option, "two years" into 2, and when the person asks a question
    instead of answering, the question is answered and the same profile question is asked again. */
-const FB_QLIKE = /\?\s*$|^(what|how|why|when|where|who|which|naweza|nawezaje|nini)\b/i;
+const FB_QLIKE = /\?\s*$|^(what|how|why|when|where|who|which|do|does|did|can|could|is|are|will|would|have|has|am|naweza|nawezaje|ninaweza|nini|je|kuna|ni)\b/i;
+// "No company", "none", "sina": the person has nothing to give for this question. Only these steps may be left empty:
+const FB_NONEISH = /^(no|none|nothing|nil|nope|nah|n\/?a|not applicable|sina|hakuna|i don'?t( have)?( any)?|i do not( have)?( any)?|i have (no|none)|no (company|certifications?|certificates?|projects?|achievements?|jobs?|past jobs?|experience|languages?))\b[^?]{0,25}$/i;
+const FB_OPTIONAL = new Set(['certifications', 'achievements', 'languages', 'project_details', 'resp', 'period']);
 function fbStepKind(s) { return s.yn ? 'yn' : s.opts ? 'opts' : s.k === 'years_experience' ? 'years' : s.k === 'phone' ? 'phone' : 'free'; }
 async function fbSmart(env, psid, s, val, reask, msg) {
   const kind = fbStepKind(s), opts = s.yn ? ['Yes', 'No'] : (s.opts || null);
+  if (kind === 'free' && val.length <= 40 && FB_NONEISH.test(val)) return { none: true };
   let j = null;
   if (!isOffTopic(val) && val.length <= 300) {
-    const rule = { opts: 'value must be exactly one of: ' + (opts || []).join(' | '), yn: 'value must be exactly Yes or No', years: 'value is the number of years as digits only, for example 2 or 0.5', phone: 'value is the phone number, digits only', free: 'value is the reply unchanged' }[kind];
+    const rule = { opts: 'value must be exactly one of: ' + (opts || []).join(' | '), yn: 'value must be exactly Yes or No', years: 'value is the number of years as digits only, for example 2 or 0.5', phone: 'value is the phone number, digits only', free: 'value is only the answer, without filler words such as "my name is" or "I studied", keeping names, spelling and lists as the person wrote them, and never adding anything' }[kind];
     const sys = 'You read one reply typed by a job seeker in Kenya on a Messenger chat that builds their career profile. The reply may be in English, Swahili or Sheng and may have typos. '
-      + 'Decide whether the reply answers the question, or is a different question or comment. Reply with JSON only, no other text: {"type":"answer"|"question"|"unclear","value":"..."}. '
-      + 'Use "answer" only when the reply clearly answers the question; ' + rule + '. Use "question" when the person asks something or talks about something else. Use "unclear" when you cannot tell. Never guess.';
+      + 'Decide whether the reply answers the question, or is a different question or comment. Reply with JSON only, no other text: {"type":"answer"|"none"|"question"|"unclear","value":"..."}. '
+      + 'Use "answer" only when the reply clearly answers the question; ' + rule + '. Use "none" when the person says they have nothing to give for it (for example "none", "I do not have", "sina", "no company"). Use "question" when the person asks something, is confused, complains, or talks about something else. Use "unclear" when you cannot tell. Never guess.';
     try {
       const out = String(await chatLLM(env, sys, [{ role: 'user', content: `Question asked: ${s.q}\nReply: ${val}` }]) || '');
       const a = out.indexOf('{'), b = out.lastIndexOf('}');
       if (a >= 0 && b > a) j = JSON.parse(out.slice(a, b + 1));
     } catch (e) { console.log('answer check failed:', String((e && e.message) || e)); }
   } else if (isOffTopic(val)) j = { type: 'question' };
+  if (j && j.type === 'none' && kind === 'free') return { none: true };
   if (j && j.type === 'answer') {
     const v = String(j.value == null ? '' : j.value).trim();
-    if (kind === 'free') return { value: val };
+    if (kind === 'free') return { value: v && v.length <= val.length ? v : val };
     if (opts) { const o = opts.find(x => x.toLowerCase() === v.toLowerCase()); if (o) return { value: o }; }
     else if (kind === 'years') { const n = parseFloat(v); if (n >= 0 && n <= 60) return { value: String(n) }; }
     else if (kind === 'phone') { if (normalisePhone(v)) return { value: v }; }
@@ -2685,11 +2692,14 @@ async function fbSmart(env, psid, s, val, reask, msg) {
   }
   return { resp: reask(msg) };
 }
-const FB_SMART_FREE = (s, val) => FB_QLIKE.test(val) && fbStepKind(s) === 'free';
+// Typed sentences, questions and "none" answers are all read by the AI; one or two plain words (a name, a school) are saved as typed.
+const FB_FILLER = /^(i am|i'm|im|my name is|it is|it's|its|i work|i worked|i have|i did|i studied|i attended|i speak|i can|mimi|jina langu|naitwa|ninazungumza|nina)\b/i;
+const FB_SMART_FREE = (s, val) => fbStepKind(s) === 'free' && (val.split(/\s+/).length > 4 || FB_FILLER.test(val) || FB_QLIKE.test(val) || FB_NONEISH.test(val));
 async function fbStartOnboarding(env, psid, pre) {
   const st = { flow: 'onboarding', Q: FB_STEPS.slice(), qi: -1, pjCur: {}, profile: { past_jobs: [] }, wi: 0 };
   const s = fbNext(st);
   await fbStateSet(env, psid, st);
+  await fbQueueNudge(env, psid, FB_NUDGE_AUTO / 1000);   // automatic reminder if the profile is left unfinished
   return fbAsk(env, psid, s, pre);
 }
 
@@ -2711,8 +2721,21 @@ async function fbAnswer(env, ctx, psid, text, st) {
   } else if (s.k === 'years_experience') {
     if (!(parseFloat(val) >= 0)) { const r = await fbSmart(env, psid, s, val, pre => fbAsk(env, psid, s, pre), 'Please send the number of years, for example 3 🙂'); if (r.resp) return r.resp; val = r.value; }
   }
-  if (FB_SMART_FREE(s, val)) { const r = await fbSmart(env, psid, s, val, pre => fbAsk(env, psid, s, pre), 'Please type your answer 🙂'); if (r.resp) return r.resp; }
-  if (s.pj) { st.pjCur[s.k] = val; if (s.k === 'period') { st.profile.past_jobs.push(st.pjCur); st.pjCur = {}; } }
+  let noJob = false;
+  if (FB_SMART_FREE(s, val)) {
+    const r = await fbSmart(env, psid, s, val, pre => fbAsk(env, psid, s, pre), 'Please type your answer 🙂');
+    if (r.resp) return r.resp;
+    if (r.value) val = r.value;
+    if (r.none) {
+      if (s.pj && (s.k === 'company' || s.k === 'title')) {   // no company or title: there is no past job to describe, skip the rest of it and the "other past job" question
+        noJob = true;
+        while (st.Q[st.qi + 1] && (st.Q[st.qi + 1].pj || st.Q[st.qi + 1].k === 'pj_more')) st.Q.splice(st.qi + 1, 1);
+      } else if (FB_OPTIONAL.has(s.k)) val = '';
+      else return fbAsk(env, psid, s, 'Please type your answer 🙂');
+    }
+  }
+  if (noJob) st.pjCur = {};
+  else if (s.pj) { st.pjCur[s.k] = val; if (s.k === 'period') { st.profile.past_jobs.push(st.pjCur); st.pjCur = {}; } }
   else if (!s.more) st.profile[s.k] = val;
   if (val === 'Yes' && (s.k === 'past_any' || s.more)) st.Q.splice(st.qi + 1, 0, ...FB_PJ);
   await saveProfile(env, ctx, { deviceId: fbDev(psid), status: 'draft', profile: st.profile });
@@ -2750,14 +2773,19 @@ async function fbSubmit(env, ctx, psid, st) {
   await saveProfile(env, ctx, { deviceId: fbDev(psid), status: 'submitted', profile: st.profile });
   await fbLog(env, psid, 'profile_submitted');
   await fbStateClear(env, psid);
-  await fbButtons(env, psid, 'Confirmed 🎉\n\nYou have successfully created your career profile! I am now hunting opportunities for you 24/7, and I will message you every morning whenever I find matches. Enjoy your first 2 days free 🎁\n\nUntil then, enjoy a nice time.\n\nChania AI 😊', [pbtn('My Opportunities', 'FIND_OPPS')], { foot: 'Reply with a number.' });
+  await fbText(env, psid, 'Confirmed 🎉\n\nYou have successfully created your career profile! Enjoy your first 2 days free 🎁\n\nGive me a moment while I check the opportunities that match you right now.');
   // New users do not wait for 4 am: matching takes a few seconds after submitting, so check a few times and send what is found.
   for (const wait of (env.FB_POLL_MS ? String(env.FB_POLL_MS).split(',').map(Number) : [3000, 5000, 7000])) {
     await new Promise(r => setTimeout(r, wait));
     const d = await fbMatches(env, ctx, psid);
     if (await fbCarouselRecent(env, psid)) return;   // they already asked for them: do not send a second catalogue
-    if (d && d.state === 'ready' && (d.matches || []).length) return fbShowMatches(env, psid, d);
+    if (d && d.state === 'ready' && (d.matches || []).length) {
+      const n = Math.min(d.matches.length, 10);
+      return fbShowMatches(env, psid, d, `Good news 🎉 I have found ${n} ${n === 1 ? 'opportunity' : 'opportunities'} matching your profile, and I will keep hunting for more for you every day. Here ${n === 1 ? 'it is' : 'they are'}:`);
+    }
   }
+  // nothing is ready yet: this is the only case that gets the waiting message
+  return fbButtons(env, psid, 'I am now hunting opportunities for you 24/7, and I will message you every morning whenever I find matches.\n\nUntil then, enjoy a nice time.\n\nChania AI 😊', [pbtn('My Opportunities', 'FIND_OPPS')], { foot: 'Reply with a number.' });
 }
 
 // Asks the Worker's own /matches route, so locks, experience rules and open-entry jobs behave exactly as in the PWA.
@@ -2909,13 +2937,13 @@ async function fbDayPaid(env, ctx, ref, outcome) {
    whose send failed for a temporary reason is tried again a few times. Page size and speed can be changed in Cloudflare variables:
    FB_MORNING_PAGE (people per page, default 40), FB_MORNING_CONC (sent at the same time, default 8). */
 const FB_RATE_CODES = new Set([4, 17, 32, 613, 80006]);   // Graph API "too many calls" error codes
-async function fbSendMorning(env, psid, message) {
+async function fbSendMorning(env, psid, message, kind) {
   try {
     const res = await fetch(graphUrl(env, 'me/messages') + `?access_token=${encodeURIComponent(env.MESSENGER_PAGE_TOKEN || '')}`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ recipient: { id: psid }, messaging_type: 'RESPONSE', message }),
     });
-    if (res.ok) { await fbLog(env, psid, 'morning_sent'); return { ok: true }; }
+    if (res.ok) { await fbLog(env, psid, kind || 'morning_sent'); return { ok: true }; }
     const txt = await res.text(); let code = 0;
     try { code = Number(((JSON.parse(txt) || {}).error || {}).code) || 0; } catch (e) { /* not JSON */ }
     console.error('fb morning send failed', res.status, txt.slice(0, 200));
@@ -2929,6 +2957,7 @@ async function fbMorning(env) {
   await env.DB.prepare('CREATE TABLE IF NOT EXISTS fb_state (psid TEXT PRIMARY KEY, st TEXT, at INTEGER)').run();
   await ensureMatchCols(env);
   const now = Date.now();   // fixed for the whole run, so every page uses the same 24-hour window
+  await fbNudge(env, now).catch(e => console.log('fb nudge failed:', String((e && e.message) || e)));
   const pool = (await openEntryPool(env).catch(() => [])).length;   // open entry jobs fill the list up to the daily cap
   if (env.MATCH_QUEUE) { await env.MATCH_QUEUE.send({ t: 'fbmorning', after: '', now, pool }); console.log('fb morning: queued'); return; }
   let after = '', total = 0;   // no queue bound: walk the pages here, up to FB_MORNING_INLINE people
@@ -2983,6 +3012,116 @@ async function fbMorningStep(env, m, inline) {
   return { count: rows.length, next: more ? last : '' };
 }
 
+/* ---------- Profile reminder: people who started a profile but have not submitted it ----------
+   Goes out with the morning run, to everyone who was last in the chat between 1 and 24 hours ago (Messenger only allows a message inside 24 hours
+   of the person's last message), whose profile is a draft or whose onboarding is still open, and who has not had a reminder in the last 7 days.
+   It names the question they stopped at, says why finishing helps, and offers 1: Continue and 2: I need help. */
+const FB_NUDGE_IDLE = 3600000;
+const FB_NUDGE_AUTO = 3600000;   // an unfinished profile gets its reminder after one quiet hour
+// How far through the questions someone is: answered questions out of the ones that apply to them (a question about a current job only counts
+// once they said they work). It is an estimate, because a "Yes" to work experience or past jobs adds questions, so it never shows 100 until submitted.
+function fbProgress(st) {
+  if (!st || !st.Q || !st.profile) return 0;
+  const ok = x => !x.when || FB_WHEN[x.when](st.profile);
+  const total = st.Q.filter(ok).length; if (!total) return 0;
+  const done = st.Q.slice(0, Math.max(st.qi, 0)).filter(ok).length;
+  return Math.min(99, Math.round(done / total * 100));
+}
+function fbNudgeText(first, st) {
+  let where = '';
+  if (st && st.flow === 'onboarding' && st.Q && st.Q[st.qi]) { const pct = fbProgress(st); where = `\n\n${pct >= 10 ? `Your profile is ${pct}% complete\n\n` : ''}You stopped at: "${st.Q[st.qi].q}"`; }
+  else if (st && st.flow === 'review') where = '\n\nYou only need to submit it now.';
+  return `Hi ${first} 😊 Thank you for starting your profile.${where}\n\nPlease don't give up 💪 Finish it and I will begin hunting jobs for you right away 🙏\n\n1: Continue my profile\n2: I need help\n\nReply with a number.`;
+}
+async function fbNudge(env, now, idle) {
+  await env.DB.prepare('CREATE TABLE IF NOT EXISTS fb_nudge (psid TEXT PRIMARY KEY, at INTEGER NOT NULL)').run();
+  if (env.MATCH_QUEUE) { await env.MATCH_QUEUE.send({ t: 'fbnudge', after: '', now, idle }, { delaySeconds: 5 }); return; }
+  let after = '', total = 0; const cap = num(env.FB_MORNING_INLINE, 400);
+  while (total < cap) { const r = await fbNudgeStep(env, { after, now, idle }, true); total += r.count; if (!r.next) break; after = r.next; }
+}
+async function fbNudgeCount(env, now, idle) {
+  const r = await env.DB.prepare(`SELECT COUNT(*) AS n FROM fb_seen s
+      LEFT JOIN profiles p ON p.device_id = 'fb:' || s.psid
+      LEFT JOIN fb_state f ON f.psid = s.psid
+      LEFT JOIN fb_nudge n ON n.psid = s.psid
+    WHERE s.at > ? AND s.at < ? AND (p.id IS NULL OR p.status != 'submitted')
+      AND (p.status = 'draft' OR f.st LIKE '%"flow":"onboarding"%' OR f.st LIKE '%"flow":"review"%')
+      AND (n.psid IS NULL OR n.at < ?)`).bind(now - DAY_MS + 60000, now - idle, now - 7 * DAY_MS).first();
+  return (r && r.n) || 0;
+}
+// Each person who starts a profile gets one check scheduled one hour later. Still chatting then: the check moves itself on. Gone quiet with the
+// profile unsubmitted: the reminder is sent. Already reminded in the last 7 days, or submitted: nothing is sent. The morning run is the safety net.
+async function fbQueueNudge(env, psid, delaySec, tries) {
+  if (!env.MATCH_QUEUE) return;
+  try { await env.MATCH_QUEUE.send({ t: 'fbnudge1', psid, tries: tries || 0 }, { delaySeconds: Math.min(Math.max(delaySec, 60), 43200) }); }
+  catch (e) { console.log('fb nudge: could not schedule', String((e && e.message) || e)); }
+}
+/* One-time catch-up: the first request this code receives after a deploy claims a flag in the database and queues a single reminder run 10 minutes
+   later for every draft that exists by then (anyone whose last message was within the past 24 hours, whatever the idle time). Claiming the flag
+   means only one instance does it and a redeploy does not repeat it; change FB_BACKFILL_ID to run it again after a later deploy. */
+const FB_BACKFILL_ID = 'nudge-backfill-1';
+const FB_BACKFILL_DELAY = 600;
+let fbBackfillSeen = false;
+async function fbBackfillOnce(env) {
+  if (fbBackfillSeen || !env.MATCH_QUEUE || !env.DB) return;   // without the queue there is no way to wait 10 minutes: use /admin/profile-nudge instead
+  fbBackfillSeen = true;
+  try {
+    await env.DB.prepare('CREATE TABLE IF NOT EXISTS fb_state (psid TEXT PRIMARY KEY, st TEXT, at INTEGER)').run();
+    const r = await env.DB.prepare('INSERT OR IGNORE INTO fb_state (psid, st, at) VALUES (?, ?, ?)').bind('flag:' + FB_BACKFILL_ID, '{}', Date.now()).run();
+    if (!(r && r.meta && r.meta.changes)) return;   // already done
+    await env.DB.prepare('CREATE TABLE IF NOT EXISTS fb_nudge (psid TEXT PRIMARY KEY, at INTEGER NOT NULL)').run();
+    await env.MATCH_QUEUE.send({ t: 'fbnudge', after: '', idle: 0 }, { delaySeconds: FB_BACKFILL_DELAY });
+    console.log('fb nudge: catch-up queued for', FB_BACKFILL_DELAY, 'seconds from now');
+  } catch (e) { console.log('fb nudge: catch-up failed', String((e && e.message) || e)); }
+}
+async function fbNudgeOne(env, m) {
+  const seen = await env.DB.prepare('SELECT at FROM fb_seen WHERE psid = ?').bind(m.psid).first();
+  if (!seen) return;
+  const now = Date.now(), quiet = now - seen.at;
+  if (quiet < FB_NUDGE_AUTO) { if ((m.tries || 0) < 8) await fbQueueNudge(env, m.psid, Math.ceil((FB_NUDGE_AUTO - quiet) / 1000) + 60, (m.tries || 0) + 1); return; }   // still chatting
+  await fbNudgeStep(env, { after: '', now, idle: FB_NUDGE_AUTO, only: m.psid }, true);
+}
+async function fbNudgeStep(env, m, inline) {
+  const PAGE = num(env.FB_MORNING_PAGE, 40), CONC = num(env.FB_MORNING_CONC, 8);
+  const now = m.now || Date.now();
+  const { results } = await env.DB.prepare(`SELECT s.psid, p.full_name, f.st FROM fb_seen s
+      LEFT JOIN profiles p ON p.device_id = 'fb:' || s.psid
+      LEFT JOIN fb_state f ON f.psid = s.psid
+      LEFT JOIN fb_nudge n ON n.psid = s.psid
+    WHERE s.at > ? AND s.at < ? AND (p.id IS NULL OR p.status != 'submitted')
+      AND (p.status = 'draft' OR f.st LIKE '%"flow":"onboarding"%' OR f.st LIKE '%"flow":"review"%')
+      AND (n.psid IS NULL OR n.at < ?) AND s.psid > ?${m.only ? ' AND s.psid = ?' : ''} ORDER BY s.psid LIMIT ?`)
+    .bind(...[now - DAY_MS + 60000, now - (m.idle == null ? FB_NUDGE_IDLE : m.idle), now - 7 * DAY_MS, m.after || ''], ...(m.only ? [m.only] : []), PAGE).all();
+  const rows = results || [];
+  const okPsids = []; let slow = false, last = null;
+  for (let i = 0; i < rows.length && !slow; i += CONC) {
+    const part = rows.slice(i, i + CONC);
+    const outs = await Promise.all(part.map(async r => {
+      let st = null; try { st = r.st ? JSON.parse(r.st) : null; } catch (e) { /* no state */ }
+      const first = String(r.full_name || (st && st.profile && st.profile.full_name) || '').trim().split(/\s+/)[0] || 'there';
+      const out = await fbSendMorning(env, r.psid, { text: fbNudgeText(first, st) }, 'nudge_sent');
+      if (out.ok) okPsids.push(r.psid);
+      return out;
+    }));
+    outs.forEach(o => { if (o.rate) slow = true; });
+    last = part[part.length - 1].psid;
+  }
+  if (okPsids.length) {   // remember who was reminded, and what 1 and 2 mean for them
+    const stamp = Date.now(), menu = JSON.stringify({ map: { '1': 'CONTINUE_PROFILE', '2': 'PROFILE_HELP' }, at: stamp, list: [['Continue my profile', 'CONTINUE_PROFILE'], ['I need help', 'PROFILE_HELP']], extra: [], nudge: true });
+    try {
+      await env.DB.batch(okPsids.flatMap(p => [
+        env.DB.prepare('INSERT OR REPLACE INTO fb_nudge (psid, at) VALUES (?, ?)').bind(p, stamp),
+        env.DB.prepare('INSERT OR REPLACE INTO fb_state (psid, st, at) VALUES (?, ?, ?)').bind('menu:' + p, menu, stamp)]));
+    } catch (e) { console.log('fb nudge: write failed', String((e && e.message) || e)); }
+  }
+  const doneAll = !rows.length || last === rows[rows.length - 1].psid;
+  const more = rows.length === PAGE || !doneAll;
+  console.log('fb nudge page: sent', okPsids.length, 'of', rows.length, slow ? ', Meta asked us to slow down' : '');
+  if (inline) return { count: rows.length, next: more && !slow ? last : '' };
+  if (more) await env.MATCH_QUEUE.send({ t: 'fbnudge', after: last, now, idle: m.idle }, { delaySeconds: slow ? 60 : 0 });
+  return { count: rows.length, next: more ? last : '' };
+}
+
 const FB_LINE = '━━━━━━━━━━━━━━';
 const fbCase = t => { t = String(t || '').trim(); if (t && t === t.toUpperCase()) t = t.toLowerCase(); return t.charAt(0).toUpperCase() + t.slice(1); };   // normal case: "ABOUT THE JOB" -> "About the job"
 const fbBox = t => `${FB_LINE}\n ${fbBold(fbCase(t))}\n${FB_LINE}`;   // boxed section heading, in normal case like the job title
@@ -3000,7 +3139,7 @@ async function fbCarouselRecent(env, psid) {
   return !!(st && Date.now() - st.at < 30000);
 }
 
-async function fbShowMatches(env, psid, d) {
+async function fbShowMatches(env, psid, d, intro) {
   const list = (d.matches || []).slice(0, 10);
   if (!list.length) return fbText(env, psid, "Thank you for checking in 😊 I haven't found a new opportunity that matches your profile today, but please don't lose hope. New opportunities are posted every day, and I'm hunting them for you. I'll notify you as soon as I find one. Your opportunity is on its way!\n\nChania AI");
   await fbStateSet(env, 'car:' + psid, { at: Date.now() });
@@ -3014,7 +3153,7 @@ async function fbShowMatches(env, psid, d) {
   });
   await fbStateSet(env, 'jobs:' + psid, { codes, order, cur: null, at: Date.now() });
   // bold letters count double towards Messenger's size limit, so a long list goes out in parts, split between jobs
-  for (const c of fbChunks('Great 😊, I have found these opportunities for you today. Best of luck to you!\n\n' + lines.join('\n\n') + '\n\nType the job number to view full details.', 1900)) await fbText(env, psid, c);
+  for (const c of fbChunks((intro || 'Great 😊, I have found these opportunities for you today. Best of luck to you!') + '\n\n' + lines.join('\n\n') + '\n\nType the job number to view full details.', 1900)) await fbText(env, psid, c);
 }
 
 // Same order as the PWA job screen: match score and salary, title and company, the description sections, then Apply ("Why this job matches you" is left out on Messenger).
@@ -3616,7 +3755,12 @@ async function fbEditAnswer(env, ctx, psid, text, st) {
   } else if (s.k === 'years_experience') {
     if (!(parseFloat(val) >= 0)) { const r = await fbSmart(env, psid, s, val, pre => fbEditAsk(env, psid, st, s, pre), 'Please send the number of years, for example 3 🙂'); if (r.resp) return r.resp; val = r.value; }
   }
-  if (val !== null && FB_SMART_FREE(s, val)) { const r = await fbSmart(env, psid, s, val, pre => fbEditAsk(env, psid, st, s, pre), 'Please type your answer 🙂'); if (r.resp) return r.resp; }
+  if (val !== null && FB_SMART_FREE(s, val)) {
+    const r = await fbSmart(env, psid, s, val, pre => fbEditAsk(env, psid, st, s, pre), 'Please type your answer 🙂');
+    if (r.resp) return r.resp;
+    if (r.value) val = r.value;
+    if (r.none) { if (FB_OPTIONAL.has(s.k)) val = ''; else return fbEditAsk(env, psid, st, s, 'Please type your answer 🙂'); }
+  }
   const p = st.profile;
   if (val !== null) {
     if (s.pj) { st.pjCur[s.k] = val; if (s.k === 'period') { p.past_jobs.push(st.pjCur); st.pjCur = {}; } st.changed = true; }
@@ -3646,7 +3790,7 @@ async function fbMyProfile(env, ctx, psid, st) {
 /* ---------- Typed words instead of a number: the text is matched against the options of the last menu (or the main menu), and when the
    words do not match by themselves the AI decides which option the person means. Anything else carries on as a normal chat message. ---------- */
 const fbNorm = t => String(t || '').toLowerCase().replace(/[^a-z0-9 ]/g, ' ').replace(/\s+/g, ' ').trim();
-async function fbMenuMatch(env, psid, text) {
+async function fbMenuMatch(env, psid, text, noAI) {
   const mn = await fbStateGet(env, 'menu:' + psid);
   const fresh = mn && Array.isArray(mn.list) && mn.list.length && Date.now() - (mn.at || 0) < 12 * 3600000;
   const opts = (fresh ? mn.list : FB_MENU.map(b => [b.title, b.payload])).map(([t], i) => ({ n: String(i + 1), t }));
@@ -3654,7 +3798,7 @@ async function fbMenuMatch(env, psid, text) {
   const q = fbNorm(text); if (!q || q.length > 80) return null;
   const hit = opts.filter(o => { const t = fbNorm(o.t); return t === q || (!FB_QLIKE.test(text) && ((q.length >= 3 && t.includes(q)) || (t.length >= 4 && q.includes(t)))); });
   let pick = hit.length === 1 ? hit[0] : null;
-  if (!pick && !hit.length && !isOffTopic(text) && !FB_THANKS.test(text.trim()) && !FB_GREETING.test(text.trim())) {   // not the words of any option: ask the AI whether one is meant
+  if (!pick && !hit.length && !noAI && !isOffTopic(text) && !FB_THANKS.test(text.trim()) && !FB_GREETING.test(text.trim())) {   // not the words of any option: ask the AI whether one is meant
     try {
       const sys = 'A job seeker on Messenger was shown numbered options and typed words instead of a number. The words may be English, Swahili or Sheng. '
         + 'Reply with JSON only: {"choice":"<the option number>"} when they clearly ask for one of the options, otherwise {"choice":null}. Never guess; a question, thanks or small talk is null. Options:\n'
@@ -3731,7 +3875,13 @@ async function fbHandleEvent(env, ctx, ev) {
   const wasSeen = await env.DB.prepare('SELECT 1 AS x FROM fb_seen WHERE psid = ?').bind(psid).first();
   await env.DB.prepare('INSERT OR REPLACE INTO fb_seen (psid, at) VALUES (?, ?)').bind(psid, Date.now()).run();   // opens Messenger's 24-hour window for the morning message
   if (!wasSeen) await fbLog(env, psid, 'new_user');
-  if (!payload && text && /^\d{1,2}$/.test(text.trim()) && !(st && (st.flow === 'onboarding' || st.flow === 'payphone' || st.flow === 'edit'))) {   // a typed number: a job number, 00 for the next job, or a choice from the last menu (profile answers keep priority)
+  const mn0 = st && st.flow === 'onboarding' ? await fbStateGet(env, 'menu:' + psid) : null;
+  const nudgeMenu = !!(mn0 && mn0.nudge && Date.now() - (mn0.at || 0) < 26 * 3600000);   // the profile reminder was the last thing sent: its numbers and words count even in the middle of onboarding
+  if (nudgeMenu && !payload && text && !/^\d{1,2}$/.test(text.trim())) {
+    const p = await fbMenuMatch(env, psid, text.trim(), true);
+    if (p) { payload = p; text = null; } else await fbStateClear(env, 'menu:' + psid);   // a normal answer: the reminder's numbers no longer apply
+  }
+  if (!payload && text && /^\d{1,2}$/.test(text.trim()) && (nudgeMenu || !(st && (st.flow === 'onboarding' || st.flow === 'payphone' || st.flow === 'edit')))) {   // a typed number: a job number, 00 for the next job, or a choice from the last menu (profile answers keep priority)
     const p = await fbNumberPayload(env, psid, text.trim());
     if (p) { payload = p; text = null; }
   }
@@ -3743,6 +3893,19 @@ async function fbHandleEvent(env, ctx, ev) {
     if (st.review) { st = fbReviewOf(st); await fbStateSet(env, psid, st); } else { await fbStateClear(env, psid); st = null; }
   }
   { const [kind, detail] = fbClassify(st, text, payload); await fbLog(env, psid, kind, detail); }   // every message or tap is recorded for the admin dashboard
+  if (payload === 'CONTINUE_PROFILE') {   // from the profile reminder: back to the exact question where the person stopped
+    await fbStateClear(env, 'menu:' + psid);
+    if (st && st.flow === 'onboarding' && st.Q && st.Q[st.qi]) return fbAsk(env, psid, st.Q[st.qi], fbProgress(st) >= 10 ? `Welcome back 😊 Your profile is ${fbProgress(st)}% complete, let us finish it.` : 'Welcome back 😊 Let us continue.');
+    if (st && st.flow === 'review') return fbReviewButtons(env, psid, 'You are one step away. Here is your career profile:', st.profile);
+    return fbStartOnboarding(env, psid, 'Welcome back 😊 Let us continue with your profile.');
+  }
+  if (payload === 'PROFILE_HELP') {
+    const cur = st && st.flow === 'onboarding' && st.Q && st.Q[st.qi];
+    const lines = ['No problem 🙏 Here is some help.'];
+    if (cur) lines.push(`Your question was: ${cur.q}${cur.ex ? ' (' + cur.ex + ')' : ''}`);
+    lines.push('• Type your answer in your own words, I will understand.', '• For questions like certifications or achievements, type "none" if you have nothing to add.', '• You can ask me anything and I will answer, then bring you back to your question.', '• Your answers are saved as you go, so you can stop and come back any time.');
+    return fbButtons(env, psid, lines.join('\n'), [pbtn('Continue my profile', 'CONTINUE_PROFILE')], { nudge: true });
+  }
   if (payload === 'EDIT_MENU') return fbEditMenu(env, ctx, psid, st);
   if (payload && payload.startsWith('EDIT_SEC:')) return fbEditSection(env, ctx, psid, parseInt(payload.slice(9), 10), st);
   if (payload === 'FIND_OPPS') return fbFindOpps(env, ctx, psid, st);
@@ -3823,6 +3986,7 @@ async function handleMessengerEvents(req, env, ctx) {
 const worker = {
   async fetch(req, env, ctx) {
     const url = new URL(req.url);
+    if (ctx && ctx.waitUntil) ctx.waitUntil(fbBackfillOnce(env));   // first request after a deploy: schedule the one-time reminder catch-up
     if (req.method === 'OPTIONS') return new Response(null, { headers: cors(env) });
     try {
       if (url.pathname === '/health') return json(env, { ok: true });
@@ -4060,6 +4224,16 @@ const worker = {
       if ((url.pathname === '/admin/pay-test' || url.pathname === '/admin/pay-check') && req.method === 'POST') {
         if (req.headers.get('Authorization') !== `Bearer ${env.ADMIN_SECRET}`) return json(env, { error: 'unauthorized' }, 401);
         return url.pathname === '/admin/pay-test' ? handleAdminPayTest(url, env) : handleAdminPayCheck(url, env);
+      }
+      // Send the profile reminder now: POST /admin/profile-nudge?dry=1 only counts who would get it; without dry=1 it sends. idle=<minutes> (default 60) skips anyone who was in the chat more recently than that.
+      if (url.pathname === '/admin/profile-nudge' && req.method === 'POST') {
+        if (req.headers.get('Authorization') !== `Bearer ${env.ADMIN_SECRET}`) return json(env, { error: 'unauthorized' }, 401);
+        const idle = Math.max(parseInt(url.searchParams.get('idle') || '60', 10) || 0, 0) * 60000, now = Date.now();
+        await env.DB.prepare('CREATE TABLE IF NOT EXISTS fb_nudge (psid TEXT PRIMARY KEY, at INTEGER NOT NULL)').run();
+        const n = await fbNudgeCount(env, now, idle);
+        if (url.searchParams.get('dry') === '1') return json(env, { dry: true, would_send: n });
+        await fbNudge(env, now, idle);
+        return json(env, { started: true, will_send_to_up_to: n });
       }
       if (url.pathname === '/admin/trigger' && req.method === 'POST') {
         if (req.headers.get('Authorization') !== `Bearer ${env.ADMIN_SECRET}`) return json(env, { error: 'unauthorized' }, 401);
