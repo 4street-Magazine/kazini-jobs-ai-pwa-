@@ -1356,9 +1356,9 @@ ON FACEBOOK MESSENGER (this conversation is in Messenger, so these facts replace
 - Chania AI hunts for opportunities for the user 24/7, every day, and messages them every morning whenever it finds matches. Do not describe when or how jobs are collected and matched.
 - FREE TRIAL: every new user gets 2 days (48 hours) free, starting the moment they submit their profile. The daily contribution starts when the 48 hours are over.
 - PRICING ON MESSENGER: after the free trial, a daily contribution of KSh ${'${KES}'} paid by M-Pesa prompt. It includes all the user's opportunities for today and a CV and cover letter tailored for each opportunity. Nothing is charged on a day with no matches.
-- To pay, the user taps "Pay Contribution"; an M-Pesa prompt appears on their phone and they enter their PIN only on that prompt.
-- To apply, the user taps "View Job" on a job card and then "Apply Job"; the tailored CV and cover letter are sent in the chat.
-- If the user wants jobs or a profile, tell them to tap "My Opportunities", "My Insights" or "My Career Profile" below.`.trim();
+- To pay, the user replies with the number next to "Pay Contribution"; an M-Pesa prompt appears on their phone and they enter their PIN only on that prompt.
+- To apply, the user replies with the number next to "View Job" on a job card and then next to "Apply Job"; the tailored CV and cover letter are sent in the chat.
+- If the user wants jobs or a profile, tell them to reply with the number: 1 for "My Opportunities", 2 for "My Insights", 3 for "My Career Profile" in the menu below. The menu is numbered, so never tell the user to tap anything.`.trim();
 
 function chatSystem(env, step, channel) {
   const support = env.SUPPORT_CONTACT ? `\nSupport contact: ${env.SUPPORT_CONTACT}` : '';
@@ -2628,9 +2628,17 @@ async function fbButtons(env, psid, text, buttons, more) {
   const list = (buttons || []).filter(b => b && b.type === 'postback');
   const map = {};
   list.forEach((b, i) => { map[String(i + 1)] = b.payload; });
-  await fbStateSet(env, 'menu:' + psid, { map, at: Date.now() });
+  await fbStateSet(env, 'menu:' + psid, { map, at: Date.now(), list: list.map(b => [b.title, b.payload]), extra: (more && more.lines) || [] });
   const lines = list.map((b, i) => `${i + 1}: ${b.title}`).concat((more && more.lines) || []);
   return fbText(env, psid, [String(text), lines.join('\n'), (more && more.foot) || (lines.length ? 'Reply with a number.' : '')].filter(Boolean).join('\n\n'));
+}
+// After any reply that is not a menu choice (thanks, a question, small talk), the options still waiting are shown again, so the person is
+// always told what to do next. With nothing waiting (or an old menu) the main menu is shown.
+async function fbFollowUp(env, psid, text) {
+  const mn = await fbStateGet(env, 'menu:' + psid);
+  if (mn && Array.isArray(mn.list) && mn.list.length && Date.now() - (mn.at || 0) < 12 * 3600000)
+    return fbButtons(env, psid, text, mn.list.map(([t, p]) => pbtn(t, p)), { lines: mn.extra || [] });
+  return fbButtons(env, psid, text, FB_MENU);
 }
 const FB_DEFAULT_MENU = { '1': 'FIND_OPPS', '2': 'INSIGHTS', '3': 'MY_PROFILE', '4': 'FAQS' };   // what 1, 2 and 3 mean when no other menu is waiting
 const pbtn = (title, payload) => ({ type: 'postback', title, payload });
@@ -3698,11 +3706,14 @@ async function fbHandleEvent(env, ctx, ev) {
     if (/^(my )?(career )?profile$/.test(t)) return fbMyProfile(env, ctx, psid, st);
     if (/^faqs?$/.test(t)) return fbFaqs(env, psid);
   }
+  if (text && !payload && !(st && st.flow && st.flow !== 'chat') && FB_THANKS.test(text.trim())) return fbFollowUp(env, psid, "You're welcome! 😊 Good luck. What would you like to do next?");
   if (text && !payload && !(st && st.flow && st.flow !== 'chat') && !FB_GREETING.test(text.trim())) return fbChat(env, psid, text, st);   // a question: answered by Gemini (Workers AI if Gemini fails), like the PWA chat
-  if (payload === 'GET_STARTED' || ev.message || ev.postback) return fbWelcome(env, psid);
+  if (payload === 'GET_STARTED' || (text && FB_GREETING.test(text.trim()))) return fbWelcome(env, psid);
+  if (ev.message || ev.postback) return fbFollowUp(env, psid, 'Please reply with a number from the options below 😊');   // a sticker, a photo, a thumbs-up or an old button: the waiting options again
 }
 
 // "Hi", "hello", "menu" and the like still get the welcome menu; anything else typed outside a flow is answered as a question
+const FB_THANKS = /^(thanks?( you)?( a lot| so much| very much)?|thank u|thanx|thx|ty|asante( sana)?|ok(ay)? thanks?|cheers)[\s!.,😊🙏👍]*$/i;
 const FB_GREETING = /^(hi+|hello+|hey+|helo|hallo|habari\w*|mambo|niaje|sasa|vipi|start|menu|get started|good (morning|afternoon|evening))[\s!.,😊👋]*$/i;
 async function fbChat(env, psid, text, st) {
   await fbAction(env, psid, 'typing_on');
@@ -3714,9 +3725,9 @@ async function fbChat(env, psid, text, st) {
     try { reply = tidyReply(await chatLLM(env, chatSystem(env, null, 'messenger'), [...hist, { role: 'user', content: q }])); }
     catch (e) { console.log('messenger chat failed:', String((e && e.message) || e)); }
   }
-  if (!reply) return fbWelcome(env, psid);   // both AIs failed: show the menu instead of silence
+  if (!reply) return fbFollowUp(env, psid, 'Please reply with a number from the options below 😊');   // both AIs failed: the waiting options instead of silence
   await fbStateSet(env, psid, { flow: 'chat', h: [...hist, { role: 'user', content: q }, { role: 'assistant', content: reply }].slice(-8) });
-  return reply.length <= 640 ? fbButtons(env, psid, reply, FB_MENU) : (await fbText(env, psid, reply), fbButtons(env, psid, 'Anything else I can help with? 😊', FB_MENU));
+  return reply.length <= 640 ? fbFollowUp(env, psid, reply) : (await fbText(env, psid, reply), fbFollowUp(env, psid, 'Anything else I can help with? 😊'));
 }
 
 async function handleMessengerVerify(url, env) {
