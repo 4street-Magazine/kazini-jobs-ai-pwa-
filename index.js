@@ -3643,6 +3643,30 @@ async function fbMyProfile(env, ctx, psid, st) {
 }
 
 // A typed number becomes the payload a button used to send: 8 and up open that job, 00 moves to the next job, other single digits pick from the last menu.
+/* ---------- Typed words instead of a number: the text is matched against the options of the last menu (or the main menu), and when the
+   words do not match by themselves the AI decides which option the person means. Anything else carries on as a normal chat message. ---------- */
+const fbNorm = t => String(t || '').toLowerCase().replace(/[^a-z0-9 ]/g, ' ').replace(/\s+/g, ' ').trim();
+async function fbMenuMatch(env, psid, text) {
+  const mn = await fbStateGet(env, 'menu:' + psid);
+  const fresh = mn && Array.isArray(mn.list) && mn.list.length && Date.now() - (mn.at || 0) < 12 * 3600000;
+  const opts = (fresh ? mn.list : FB_MENU.map(b => [b.title, b.payload])).map(([t], i) => ({ n: String(i + 1), t }));
+  if (fresh) for (const l of mn.extra || []) { const m = /^(\d+):\s*(.+)$/.exec(l); if (m) opts.push({ n: m[1], t: m[2] }); }   // lines such as "00: Next job"
+  const q = fbNorm(text); if (!q || q.length > 80) return null;
+  const hit = opts.filter(o => { const t = fbNorm(o.t); return t === q || (!FB_QLIKE.test(text) && ((q.length >= 3 && t.includes(q)) || (t.length >= 4 && q.includes(t)))); });
+  let pick = hit.length === 1 ? hit[0] : null;
+  if (!pick && !hit.length && !isOffTopic(text) && !FB_THANKS.test(text.trim()) && !FB_GREETING.test(text.trim())) {   // not the words of any option: ask the AI whether one is meant
+    try {
+      const sys = 'A job seeker on Messenger was shown numbered options and typed words instead of a number. The words may be English, Swahili or Sheng. '
+        + 'Reply with JSON only: {"choice":"<the option number>"} when they clearly ask for one of the options, otherwise {"choice":null}. Never guess; a question, thanks or small talk is null. Options:\n'
+        + opts.map(o => `${o.n}: ${o.t}`).join('\n');
+      const out = String(await chatLLM(env, sys, [{ role: 'user', content: text }]) || '');
+      const a = out.indexOf('{'), b = out.lastIndexOf('}');
+      const c = a >= 0 && b > a ? JSON.parse(out.slice(a, b + 1)).choice : null;
+      pick = c == null ? null : opts.find(o => o.n === String(c)) || null;
+    } catch (e) { console.log('menu match failed:', String((e && e.message) || e)); }
+  }
+  return pick ? fbNumberPayload(env, psid, pick.n) : null;
+}
 async function fbNumberPayload(env, psid, t) {
   const now = Date.now();
   if (t.length === 2 || t === '8' || t === '9') {   // 8 and 9 are job numbers too
@@ -3711,6 +3735,10 @@ async function fbHandleEvent(env, ctx, ev) {
     const p = await fbNumberPayload(env, psid, text.trim());
     if (p) { payload = p; text = null; }
   }
+  if (!payload && text && !/^\d{1,2}$/.test(text.trim()) && !(st && ['onboarding', 'payphone', 'edit', 'review'].includes(st.flow))) {   // words instead of a number
+    const p = await fbMenuMatch(env, psid, text.trim());
+    if (p) { payload = p; text = null; }
+  }
   if (st && st.flow === 'edit' && payload && /^(FIND_OPPS|INSIGHTS|MY_PROFILE|FAQS|EDIT_|SUBMIT_PROFILE|PAY_DAY|JOB:|APPLY:)/.test(payload)) {   // a menu choice leaves the edit; nothing was saved
     if (st.review) { st = fbReviewOf(st); await fbStateSet(env, psid, st); } else { await fbStateClear(env, psid); st = null; }
   }
@@ -3734,6 +3762,7 @@ async function fbHandleEvent(env, ctx, ev) {
   if (payload && payload.startsWith('JOB_NONE:')) return fbText(env, psid, `I couldn't find job ${payload.slice(9)}. Type My Opportunities to see today's list 😊`);
   if (st && st.flow === 'onboarding' && text) return fbAnswer(env, ctx, psid, text, st);
   if (st && st.flow === 'edit' && text) return fbEditAnswer(env, ctx, psid, text, st);
+  if (st && st.flow === 'review' && text && /\b(edit|change|update|correct|fix)\b/i.test(text)) return fbEditMenu(env, ctx, psid, st);
   if (st && st.flow === 'review' && text) return /submit|confirm|done|yes/i.test(text) ? fbSubmit(env, ctx, psid, st) : fbButtons(env, psid, 'Choose Submit Profile when you are happy with your details 😊', [pbtn('Submit Profile', 'SUBMIT_PROFILE'), pbtn('Edit Profile', 'EDIT_PROFILE')]);
   if (text && !payload && !(st && st.flow && st.flow !== 'chat')) {   // typed fallbacks for the two menu buttons, in case a client does not send button taps
     const t = text.trim().toLowerCase().replace(/[^a-z ]/g, '').trim();
