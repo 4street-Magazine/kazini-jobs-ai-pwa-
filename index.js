@@ -2783,6 +2783,13 @@ async function fbSend(env, psid, message) {
 }
 
 // First name from Facebook (profile, then the conversation's participant name), then the name typed in the career profile.
+// First name for a message: from the profile if there is one, otherwise from their Messenger profile (people who only said hello have no profile yet)
+async function fbGreetName(env, psid, fullName) {
+  const f = String(fullName || '').trim().split(/\s+/)[0];
+  if (f) return f;
+  try { const n = await fbFirstName(env, psid); if (n && String(n).trim()) return String(n).trim(); } catch (e) { /* fall through */ }
+  return 'there';
+}
 async function fbFirstName(env, psid) {
   const token = encodeURIComponent(env.MESSENGER_PAGE_TOKEN || '');
   const first = n => String(n || '').trim().split(/\s+/)[0];
@@ -3421,7 +3428,7 @@ async function fbMorningStep(env, m, inline) {
     const outs = await Promise.all(part.map(async r => {
       const n = Math.min(r.n + pool, showCap(env));   // the same number the carousel will show
       if (!n) return { skip: true };
-      const first = String(r.full_name || '').trim().split(/\s+/)[0] || 'there';
+      const first = await fbGreetName(env, r.psid, r.full_name);
       const out = await fbSendMorning(env, r.psid, { text: `Good Morning ${first}, we have found ${n} ${n === 1 ? 'opportunity' : 'opportunities'} matching your career profile today. Take time to review and apply.\n\n1: My Opportunities\n2: My Insights\n\nReply with a number.` });
       if (out.ok) okPsids.push(r.psid);
       return out;
@@ -3531,7 +3538,7 @@ async function fbNudgeStep(env, m, inline) {
     const outs = await Promise.all(part.map(async r => {
       let st = null; try { st = r.st ? JSON.parse(r.st) : null; } catch (e) { /* no state */ }
       if (!st) fresh.add(r.psid);   // never started a profile
-      const first = String(r.full_name || (st && st.profile && st.profile.full_name) || '').trim().split(/\s+/)[0] || 'there';
+      const first = await fbGreetName(env, r.psid, r.full_name || (st && st.profile && st.profile.full_name));
       const out = await fbSendMorning(env, r.psid, { text: fbNudgeText(first, st) }, 'nudge_sent');
       if (out.ok) okPsids.push(r.psid);
       return out;
@@ -3590,8 +3597,8 @@ async function fbEveningStep(env, m, inline) {
   let sent = 0, slow = false, last = null;
   for (let i = 0; i < rows.length && !slow; i += CONC) {
     const part = rows.slice(i, i + CONC);
-    const outs = await Promise.all(part.map(r => {
-      const first = String(r.full_name || '').trim().split(/\s+/)[0] || 'there';
+    const outs = await Promise.all(part.map(async r => {
+      const first = await fbGreetName(env, r.psid, r.full_name);
       return fbSendMorning(env, r.psid, { text: fbEveningText(first) }, 'evening_sent');
     }));
     outs.forEach(o => { if (o.ok) sent++; if (o.rate) slow = true; });
