@@ -881,6 +881,9 @@ function normalizePay(o) {
   return out;
 }
 
+// The AI-written "Why you should apply" section is used only from this day (EAT, "YYYY-MM-DD"). Before it, every job shows the 3 fixed lines.
+// Change it with the WHY_AI_FROM variable; set it to "off" to always use the fixed lines.
+const whyAiOn = env => { const v = String(env.WHY_AI_FROM || '2026-12-07').trim(); if (/^off$/i.test(v)) return false; const t = Date.parse(v + 'T00:00:00+03:00'); return !(t > 0) || Date.now() >= t; };
 const INSIGHT_VERSION = 5;   // bump to re-arrange saved descriptions in the new layout
 const cleanBullets = (a, n, max, srcLow) => (Array.isArray(a) ? a : []).map(x => clean(x).replace(/^[-\u2013\u2022]\s*/, '').slice(0, max))
   .filter(x => x.length > 3 && (x.match(/\d[\d,.%]*/g) || []).every(d => srcLow.includes(d.replace(/[.,]+$/, '')))).slice(0, n);
@@ -932,7 +935,7 @@ Reply as {"about":"","responsibilities":[],"requirements":[],"benefits":[],"comp
   }
   const pay = normalizePay(data);
   const role_label = data ? cleanRoleLabel(data.role_label, job) : '';
-  const whyItems = data ? cleanBullets(data.why_apply, 3, 180, srcLow) : [];
+  const whyItems = data && whyAiOn(env) ? cleanBullets(data.why_apply, 3, 180, srcLow) : [];
   const whySec = whyItems.length >= 2 ? { title: 'Why you should apply', items: whyItems } : null;   // written by the AI for this job; the fixed lines are only a fallback
   const withWhy = list => whySec ? placeWhy(list, whySec) : list;
   const sections = [];
@@ -1504,11 +1507,11 @@ ON FACEBOOK MESSENGER (this conversation is in Messenger, so these facts replace
 - To apply, the user replies with the number next to "View Job" on a job card and then next to "Apply Job"; the tailored CV and cover letter are sent in the chat.
 - If the user wants jobs or a profile, tell them to reply with the number: 1 for "My Opportunities", 2 for "My Insights", 3 for "My Career Profile" in the menu below. The menu is numbered, so never tell the user to tap anything.`.trim();
 
-function chatSystem(env, step, channel) {
+function chatSystem(env, step, channel, note) {
   const support = env.SUPPORT_CONTACT ? `\nSupport contact: ${env.SUPPORT_CONTACT}` : '';
   const mid = step ? `\n\nThe user is in the middle of building their profile and was just asked: "${clean(step).slice(0, 120)}". Answer their question in one or two sentences, then stop. The app will repeat the profile question itself.` : '';
   const fb = channel === 'messenger' ? '\n\n' + MESSENGER_KB.replace('${KES}', String(dailyKes(env))) : '';
-  return `${CHAT_RULES}\n\nKNOWLEDGE BASE\n${CHANIA_KB}${fb}${support}${mid}`;
+  return `${CHAT_RULES}\n\nKNOWLEDGE BASE\n${CHANIA_KB}${fb}${support}${mid}${note ? '\n\nABOUT THIS USER\n' + note : ''}`;
 }
 
 function tidyReply(t) {
@@ -2790,8 +2793,13 @@ async function fbButtons(env, psid, text, buttons, more) {
 // always told what to do next. With nothing waiting (or an old menu) the main menu is shown.
 async function fbFollowUp(env, psid, text) {
   const mn = await fbStateGet(env, 'menu:' + psid);
-  if (mn && Array.isArray(mn.list) && mn.list.length && Date.now() - (mn.at || 0) < 12 * 3600000)
-    return fbButtons(env, psid, text, mn.list.map(([t, p]) => pbtn(t, p)), { lines: mn.extra || [] });
+  if (mn && Array.isArray(mn.list) && mn.list.length && Date.now() - (mn.at || 0) < 12 * 3600000) {
+    // a waiting menu that no longer fits (Submit Profile after the profile was already submitted) is never shown again
+    const needsDraft = mn.list.some(([, p]) => p === 'SUBMIT_PROFILE');
+    const row = needsDraft ? await env.DB.prepare('SELECT status FROM profiles WHERE device_id = ?').bind(fbDev(psid)).first().catch(() => null) : null;
+    if (!(needsDraft && row && row.status === 'submitted'))
+      return fbButtons(env, psid, text, mn.list.map(([t, p]) => pbtn(t, p)), { lines: mn.extra || [] });
+  }
   return fbButtons(env, psid, text, FB_MENU);
 }
 const FB_DEFAULT_MENU = { '1': 'FIND_OPPS', '2': 'INSIGHTS', '3': 'MY_PROFILE', '4': 'FAQS' };   // what 1, 2 and 3 mean when no other menu is waiting
@@ -3045,6 +3053,7 @@ async function fbSubmit(env, ctx, psid, st) {
   await saveProfile(env, ctx, { deviceId: fbDev(psid), status: 'submitted', profile: st.profile });
   await fbLog(env, psid, 'profile_submitted');
   await fbStateClear(env, psid);
+  await fbStateClear(env, 'menu:' + psid);   // the Submit / Edit menu must not outlive the submission
   await fbText(env, psid, 'Confirmed 🎉\n\nYou have successfully created your career profile! Enjoy your first 2 days free 🎁\n\nGive me a moment while I check the opportunities that match you right now.');
   // New users do not wait for 4 am: matching takes a few seconds after submitting, so check a few times and send what is found.
   for (const wait of (env.FB_POLL_MS ? String(env.FB_POLL_MS).split(',').map(Number) : [3000, 5000, 7000])) {
@@ -4121,7 +4130,7 @@ async function fbMenuMatch(env, psid, text, noAI) {
   const q = fbNorm(text); if (!q || q.length > 80) return null;
   const hit = opts.filter(o => { const t = fbNorm(o.t); return t === q || (!FB_QLIKE.test(text) && ((q.length >= 3 && t.includes(q)) || (t.length >= 4 && q.includes(t)))); });
   let pick = hit.length === 1 ? hit[0] : null;
-  if (!pick && !hit.length && !noAI && !isOffTopic(text) && !FB_THANKS.test(text.trim()) && !FB_GREETING.test(text.trim())) {   // not the words of any option: ask the AI whether one is meant
+  if (!pick && !hit.length && !noAI && !isOffTopic(text) && !FB_THANKS.test(text.trim()) && !FB_ACK.test(text.trim()) && !FB_GREETING.test(text.trim())) {   // not the words of any option: ask the AI whether one is meant
     try {
       const sys = 'A job seeker on Messenger was shown numbered options and typed words instead of a number. The words may be English, Swahili or Sheng. '
         + 'Reply with JSON only: {"choice":"<the option number>"} when they clearly ask for one of the options, otherwise {"choice":null}. Never guess; a question, thanks or small talk is null. Options:\n'
@@ -4257,7 +4266,7 @@ async function fbHandleEvent(env, ctx, ev) {
     if (/^(my )?(career )?profile$/.test(t)) return fbMyProfile(env, ctx, psid, st);
     if (/^faqs?$/.test(t)) return fbFaqs(env, psid);
   }
-  if (text && !payload && !(st && st.flow && st.flow !== 'chat') && FB_THANKS.test(text.trim())) return fbFollowUp(env, psid, "You're welcome! 😊 Good luck. What would you like to do next?");
+  if (text && !payload && !(st && st.flow && st.flow !== 'chat') && (FB_THANKS.test(text.trim()) || FB_ACK.test(text.trim()))) return fbFollowUp(env, psid, "You're welcome! 😊 Good luck. What would you like to do next?");
   if (text && !payload && !(st && st.flow && st.flow !== 'chat') && !FB_GREETING.test(text.trim())) return fbChat(env, psid, text, st);   // a question: answered by Gemini (Workers AI if Gemini fails), like the PWA chat
   if (!text && st && (ev.message || ev.postback)) {   // a thumbs-up, sticker, photo or old button in the middle of a flow: ask the same thing again, never leave the flow
     const cur = st.Q && st.Q[st.qi];
@@ -4271,6 +4280,7 @@ async function fbHandleEvent(env, ctx, ev) {
 }
 
 // "Hi", "hello", "menu" and the like still get the welcome menu; anything else typed outside a flow is answered as a question
+const FB_ACK = /^(best|best of luck|ok(ay)?|okey|great|nice|good|cool|wow|alright|all right|sawa|poa|fine|amen|noted|blessed|god bless( you)?|good job|well done)[\s!.,😊🙏👍]*$/i;   // a short reply to our message: not a question for the AI
 const FB_THANKS = /^(thanks?( you)?( a lot| so much| very much)?|thank u|thanx|thx|ty|asante( sana)?|ok(ay)? thanks?|cheers)[\s!.,😊🙏👍]*$/i;
 const FB_GREETING = /^(hi+|hello+|hey+|helo|hallo|habari\w*|mambo|niaje|sasa|vipi|start|menu|get started|good (morning|afternoon|evening))[\s!.,😊👋]*$/i;
 async function fbChat(env, psid, text, st) {
@@ -4278,9 +4288,16 @@ async function fbChat(env, psid, text, st) {
   const q = String(text).trim().slice(0, 1000);
   const hist = (st && st.flow === 'chat' && Array.isArray(st.h)) ? st.h.slice(-8) : [];   // the last few turns, so follow-up questions make sense
   let reply = '';
+  let note = '';
+  try {
+    const row = await env.DB.prepare('SELECT status FROM profiles WHERE device_id = ?').bind(fbDev(psid)).first();
+    note = row && row.status === 'submitted'
+      ? 'This person ALREADY created and submitted their career profile and is receiving job matches. Never suggest creating a profile or submitting it again. If they need something, point them to My Opportunities (1), My Insights (2) or My Career Profile (3), where they can also edit their profile.'
+      : 'This person has not finished their career profile yet. You may invite them to reply 1 to start it.';
+  } catch (e) { /* no note */ }
   if (isOffTopic(q)) reply = offTopicReply(q);
   else {
-    try { reply = tidyReply(await chatLLM(env, chatSystem(env, null, 'messenger'), [...hist, { role: 'user', content: q }])); }
+    try { reply = tidyReply(await chatLLM(env, chatSystem(env, null, 'messenger', note), [...hist, { role: 'user', content: q }])); }
     catch (e) { console.log('messenger chat failed:', String((e && e.message) || e)); }
   }
   if (!reply) return fbFollowUp(env, psid, 'Please reply with a number from the options below 😊');   // both AIs failed: the waiting options instead of silence
