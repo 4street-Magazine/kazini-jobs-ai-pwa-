@@ -2066,6 +2066,106 @@ async function applyLocks(env, profileId, list, appliedRows) {
   });
 }
 
+/* ---------- Health panel: open /admin/health on your phone, type the admin password, and see whether descriptions, matching and the Messenger messages are working ---------- */
+async function handleAdminHealth(env, url) {
+  await ensureVecTable(env); await ensureInsightColumn(env); await ensureMatchCols(env); await ensureFbEvents(env);
+  const now = Date.now(), days = Math.max(num(env.JOB_WINDOW_DAYS, 7), num(env.SWEEP_JOB_DAYS, 1));
+  const V = INSIGHT_VERSION, win = "id IN (SELECT id FROM vecs WHERE kind = 'j' AND at > " + (now - days * DAY_MS) + ")";
+  const READY = "insight IS NOT NULL AND json_valid(insight) AND json_extract(insight, '$.v') = " + V + " AND json_extract(insight, '$.ai') = 1";
+  const FAILED = "insight IS NOT NULL AND json_valid(insight) AND json_extract(insight, '$.v') = " + V + " AND json_extract(insight, '$.ai') = 0";
+  const HASM = "EXISTS (SELECT 1 FROM matches m WHERE m.job_id = jobs.id)";
+  const q = async (sql, ...b) => { try { const r = await env.DB.prepare(sql).bind(...b).first(); return r ? (r.n == null ? 0 : r.n) : 0; } catch (e) { return null; } };
+  const n = {
+    jobs_in_window: await q('SELECT COUNT(*) AS n FROM jobs WHERE ' + win),
+    desc_ready: await q('SELECT COUNT(*) AS n FROM jobs WHERE ' + win + ' AND ' + READY),
+    desc_failed: await q('SELECT COUNT(*) AS n FROM jobs WHERE ' + win + ' AND ' + FAILED),
+    desc_missing: await q("SELECT COUNT(*) AS n FROM jobs WHERE " + win + " AND (insight IS NULL OR insight = '')"),
+    matched_jobs: await q('SELECT COUNT(*) AS n FROM jobs WHERE ' + win + ' AND ' + HASM),
+    matched_not_ready: await q('SELECT COUNT(*) AS n FROM jobs WHERE ' + win + ' AND ' + HASM + ' AND NOT (' + READY + ')'),
+    with_ai_why: await q('SELECT COUNT(*) AS n FROM jobs WHERE ' + win + ' AND ' + READY + " AND insight LIKE '%Why you should apply%'"),
+    matches_24h: await q('SELECT COUNT(*) AS n FROM matches WHERE created_at > ?', now - DAY_MS),
+    profiles_matched_24h: await q('SELECT COUNT(DISTINCT profile_id) AS n FROM matches WHERE created_at > ?', now - DAY_MS),
+    matches_not_shown: await q('SELECT COUNT(*) AS n FROM matches WHERE shown_at IS NULL'),
+    submitted_profiles: await q("SELECT COUNT(*) AS n FROM profiles WHERE status = 'submitted'"),
+    jobs_waiting_to_embed: await q('SELECT COUNT(*) AS n FROM jobs WHERE embedded = 0'),
+  };
+  const ev = {};
+  try {
+    const { results } = await env.DB.prepare("SELECT kind, COUNT(*) AS n, MAX(at) AS last FROM fb_events WHERE at > ? AND kind IN ('new_user','morning_sent','matches_shown','evening_sent','nudge_sent','profile_submitted','pay_success') GROUP BY kind").bind(now - DAY_MS).all();
+    for (const r of results || []) ev[r.kind] = { n: r.n, last: r.last };
+  } catch (e) { /* table not ready */ }
+  let pend_nudge = null, pend_evening = null;
+  try { pend_nudge = await fbNudgeCount(env, now, FB_NUDGE_IDLE); } catch (e) { /* ignore */ }
+  try { pend_evening = await fbEveningCount(env, now); } catch (e) { /* ignore */ }
+  const cfg = { why_ai_on: whyAiOn(env), why_ai_from: String(env.WHY_AI_FROM || '2026-12-07'), gemini_key: !!env.GEMINI_API_KEY, queue_bound: !!env.MATCH_QUEUE, vectorize_bound: !!(env.JOB_VEC && env.PROFILE_VEC) };
+  let ai = null;
+  if (url.searchParams.get('ai') === '1') {
+    const t0 = Date.now(); ai = { engine: cfg.gemini_key ? 'Gemini' : 'Workers AI', ok: false };
+    try {
+      const msgs = [{ role: 'system', content: 'Reply with one JSON object only, no other text.' }, { role: 'user', content: 'Reply as {"ok":true}' }];
+      const r = cfg.gemini_key ? await runGemini(env, 50, msgs) : await runWorkersLLM(env, 50, msgs);
+      const t = String((r && r.response) || ''), a = t.indexOf('{'), b = t.lastIndexOf('}');
+      ai.ok = a >= 0 && b > a && !!JSON.parse(t.slice(a, b + 1));
+    } catch (e) { ai.error = String((e && e.message) || e).slice(0, 200); }
+    ai.ms = Date.now() - t0;
+  }
+  const ago = t => !t ? 'never in the last 24 hours' : Math.max(1, Math.round((now - t) / 60000)) + ' min ago';
+  const checks = [];
+  const add = (st, title, detail) => checks.push({ st, title, detail });
+  const mn = n.matched_not_ready, mj = n.matched_jobs;
+  add(mn === null ? 'warn' : mn === 0 ? 'ok' : (mj && mn / mj > 0.2 ? 'bad' : 'warn'), 'Descriptions of matched jobs', mn === null ? 'Could not read the jobs table.' : mn === 0 ? 'All ' + mj + ' matched jobs have their prepared description.' : mn + ' of ' + mj + ' matched jobs have no prepared description yet (' + n.desc_failed + ' failed, ' + n.desc_missing + ' not tried). Press Prepare next batch.');
+  if (ai) add(ai.ok ? (ai.ms > 15000 ? 'warn' : 'ok') : 'bad', 'AI engine (' + ai.engine + ')', ai.ok ? 'Answered in ' + (ai.ms / 1000).toFixed(1) + ' s.' : 'No valid answer after ' + (ai.ms / 1000).toFixed(1) + ' s. ' + (ai.error || ''));
+  else add('info', 'AI engine', 'Press Test AI now to check it answers.');
+  add(cfg.why_ai_on ? 'ok' : 'info', 'Why you should apply', cfg.why_ai_on ? 'AI-written from ' + cfg.why_ai_from + '. ' + n.with_ai_why + ' of ' + n.desc_ready + ' prepared jobs have it.' : 'Scripted lines until ' + cfg.why_ai_from + '.');
+  add(!n.matches_24h ? 'warn' : 'ok', 'Matching', n.matches_24h + ' matches for ' + n.profiles_matched_24h + ' of ' + n.submitted_profiles + ' submitted profiles in the last 24 hours. ' + n.jobs_waiting_to_embed + ' jobs still waiting to be embedded.');
+  const m = ev.morning_sent;
+  add(m ? 'ok' : 'warn', 'Morning messages', m ? m.n + ' sent, last ' + ago(m.last) + '.' : 'None sent in the last 24 hours.');
+  const e1 = ev.evening_sent;
+  add(e1 ? 'ok' : 'warn', 'Evening reminders', (e1 ? e1.n + ' sent, last ' + ago(e1.last) + '. ' : 'None sent in the last 24 hours. ') + (pend_evening == null ? '' : pend_evening + ' would still get one now.'));
+  const nu = ev.new_user, nd = ev.nudge_sent;
+  add('info', 'Reminders to new users', (nu ? nu.n : 0) + ' new users in 24 hours, ' + (nd ? nd.n : 0) + ' reminders sent, last ' + ago(nd && nd.last) + '. ' + (pend_nudge == null ? '' : pend_nudge + ' waiting right now.'));
+  add(cfg.queue_bound && cfg.vectorize_bound ? 'ok' : 'bad', 'Background workers', 'Queue ' + (cfg.queue_bound ? 'connected' : 'NOT connected') + ', vector search ' + (cfg.vectorize_bound ? 'connected' : 'NOT connected') + '.');
+  return json(env, { at: now, checks, numbers: n, events_24h: ev, pending: { profile_reminders: pend_nudge, evening: pend_evening }, config: cfg });
+}
+const ADMIN_HEALTH_HTML = String.raw`<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Chania AI health</title>
+<style>
+:root{--bg:#f6f6f3;--card:#fff;--tx:#1c1c1a;--mu:#6b6b66;--bd:#e3e3de;--ok:#1d9e75;--warn:#ba7517;--bad:#d03b3b;--info:#378add}
+@media(prefers-color-scheme:dark){:root{--bg:#141414;--card:#1f1f1f;--tx:#eee;--mu:#9a9a94;--bd:#333}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--tx);font:15px/1.5 system-ui,sans-serif;padding:14px;max-width:640px;margin:auto}
+h1{font-size:20px;margin:6px 0 2px}p.s{color:var(--mu);margin:0 0 12px;font-size:13px}
+input,button{font:inherit;border-radius:10px;border:1px solid var(--bd);padding:10px 12px;background:var(--card);color:var(--tx)}
+input{width:100%;margin-bottom:8px}button{cursor:pointer;margin:0 6px 8px 0}button.p{background:var(--tx);color:var(--bg);border-color:var(--tx)}
+.row{display:flex;gap:10px;background:var(--card);border:1px solid var(--bd);border-radius:12px;padding:12px;margin-bottom:8px}
+.dot{width:12px;height:12px;border-radius:50%;margin-top:6px;flex:none}.ok{background:var(--ok)}.warn{background:var(--warn)}.bad{background:var(--bad)}.info{background:var(--info)}
+.t{font-weight:600}.d{color:var(--mu);font-size:13px}pre{white-space:pre-wrap;background:var(--card);border:1px solid var(--bd);border-radius:12px;padding:10px;font-size:12px;overflow:auto}
+table{width:100%;border-collapse:collapse;font-size:13px}td{padding:5px 2px;border-bottom:1px solid var(--bd)}td:last-child{text-align:right;font-weight:600}
+</style></head><body>
+<h1>Chania AI health</h1><p class="s" id="when">Type your admin password to begin.</p>
+<input id="pw" type="password" placeholder="Admin password" autocomplete="current-password">
+<div><button class="p" id="go">Check now</button><button id="ai">Test AI now</button><button id="warm">Prepare next batch</button><button id="dn">Count profile reminders</button></div>
+<div id="out"></div><div id="tbl"></div><pre id="log" style="display:none"></pre>
+<script>
+var $=function(i){return document.getElementById(i)};var pw=$('pw');
+try{pw.value=sessionStorage.getItem('cpw')||''}catch(e){}
+function hdr(){try{sessionStorage.setItem('cpw',pw.value)}catch(e){}return{Authorization:'Bearer '+pw.value}}
+function log(t){var l=$('log');l.style.display='block';l.textContent=t}
+function el(tag,cls,txt){var e=document.createElement(tag);if(cls)e.className=cls;if(txt!=null)e.textContent=txt;return e}
+function load(ai){
+  $('when').textContent='Checking...';
+  fetch('/admin/health-data'+(ai?'?ai=1':''),{headers:hdr()}).then(function(r){return r.json().then(function(j){return{ok:r.ok,j:j}})}).then(function(x){
+    if(!x.ok){$('when').textContent='Wrong password or not allowed.';return}
+    var j=x.j;$('when').textContent='Checked at '+new Date(j.at).toLocaleTimeString();
+    var o=$('out');o.textContent='';
+    j.checks.forEach(function(c){var r=el('div','row');r.appendChild(el('div','dot '+c.st));var b=el('div');b.appendChild(el('div','t',c.title));b.appendChild(el('div','d',c.detail));r.appendChild(b);o.appendChild(r)});
+    var t=$('tbl');t.textContent='';var tb=el('table');Object.keys(j.numbers).forEach(function(k){var tr=el('tr');tr.appendChild(el('td',null,k.replace(/_/g,' ')));tr.appendChild(el('td',null,String(j.numbers[k])));tb.appendChild(tr)});t.appendChild(tb);
+  }).catch(function(e){$('when').textContent='Could not reach the server: '+e})
+}
+$('go').onclick=function(){load(false)};$('ai').onclick=function(){load(true)};
+$('warm').onclick=function(){log('Preparing...');fetch('/admin/warm?key='+encodeURIComponent(pw.value)).then(function(r){return r.text()}).then(function(t){log('Prepare next batch: '+t);load(false)})};
+$('dn').onclick=function(){fetch('/admin/profile-nudge?dry=1',{method:'POST',headers:hdr()}).then(function(r){return r.text()}).then(function(t){log('Profile reminders (count only, nothing sent): '+t)})};
+if(pw.value)load(false);
+</script></body></html>`;
+
 const ADMIN_PANEL_HTML = String.raw`<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
@@ -4629,6 +4729,13 @@ const worker = {
       if (url.pathname === '/admin/overview' && req.method === 'GET') {
         if (!env.ADMIN_SECRET || req.headers.get('Authorization') !== `Bearer ${env.ADMIN_SECRET}`) return json(env, { error: 'unauthorized' }, 401);
         return handleAdminOverview(env);
+      }
+      if (url.pathname === '/admin/health' && req.method === 'GET') {
+        return new Response(ADMIN_HEALTH_HTML, { headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'X-Frame-Options': 'DENY', 'X-Robots-Tag': 'noindex', 'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'" } });
+      }
+      if (url.pathname === '/admin/health-data' && req.method === 'GET') {
+        if (!env.ADMIN_SECRET || req.headers.get('Authorization') !== `Bearer ${env.ADMIN_SECRET}`) return json(env, { error: 'unauthorized' }, 401);
+        return handleAdminHealth(env, url);
       }
       if (url.pathname === '/admin/panel' && req.method === 'GET') {
         return new Response(ADMIN_PANEL_HTML, { headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'X-Frame-Options': 'DENY', 'X-Robots-Tag': 'noindex', 'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'" } });
