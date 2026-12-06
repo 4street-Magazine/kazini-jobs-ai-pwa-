@@ -3309,6 +3309,7 @@ function fbProgress(st) {
   return Math.min(99, Math.round(done / total * 100));
 }
 function fbNudgeText(first, st) {
+  if (!st) return `Hi ${first} 😊 Thank you for reaching out. That was a great first step 🌟\n\nI am your AI job hunting assistant, and you do not have to search alone anymore. Tell me about your skills and education, and I will find matching jobs for you every morning, with a CV and cover letter ready for each one 🙏\n\nMany people are just one application away from their breakthrough. Let us get you there 💪\n\n1: Create my profile\n2: I need help\n\nReply with a number.`;
   let where = '';
   if (st && st.flow === 'onboarding' && st.Q && st.Q[st.qi]) { const pct = fbProgress(st); where = `\n\n${pct >= 10 ? `Your profile is ${pct}% complete\n\n` : ''}You stopped at: "${st.Q[st.qi].q}"`; }
   else if (st && st.flow === 'review') where = '\n\nYou only need to submit it now.';
@@ -3326,7 +3327,7 @@ async function fbNudgeCount(env, now, idle) {
       LEFT JOIN fb_state f ON f.psid = s.psid
       LEFT JOIN fb_nudge n ON n.psid = s.psid
     WHERE s.at > ? AND s.at < ? AND (p.id IS NULL OR p.status != 'submitted')
-      AND (p.status = 'draft' OR f.st LIKE '%"flow":"onboarding"%' OR f.st LIKE '%"flow":"review"%')
+      AND (p.status = 'draft' OR f.st LIKE '%"flow":"onboarding"%' OR f.st LIKE '%"flow":"review"%' OR (p.id IS NULL AND f.psid IS NULL))
       AND (n.psid IS NULL OR n.at < ?)`).bind(now - DAY_MS + 60000, now - idle, now - 7 * DAY_MS).first();
   return (r && r.n) || 0;
 }
@@ -3370,15 +3371,16 @@ async function fbNudgeStep(env, m, inline) {
       LEFT JOIN fb_state f ON f.psid = s.psid
       LEFT JOIN fb_nudge n ON n.psid = s.psid
     WHERE s.at > ? AND s.at < ? AND (p.id IS NULL OR p.status != 'submitted')
-      AND (p.status = 'draft' OR f.st LIKE '%"flow":"onboarding"%' OR f.st LIKE '%"flow":"review"%')
+      AND (p.status = 'draft' OR f.st LIKE '%"flow":"onboarding"%' OR f.st LIKE '%"flow":"review"%' OR (p.id IS NULL AND f.psid IS NULL))
       AND (n.psid IS NULL OR n.at < ?) AND s.psid > ?${m.only ? ' AND s.psid = ?' : ''} ORDER BY s.psid LIMIT ?`)
     .bind(...[now - DAY_MS + 60000, now - (m.idle == null ? FB_NUDGE_IDLE : m.idle), now - 7 * DAY_MS, m.after || ''], ...(m.only ? [m.only] : []), PAGE).all();
   const rows = results || [];
-  const okPsids = []; let slow = false, last = null;
+  const okPsids = [], fresh = new Set(); let slow = false, last = null;
   for (let i = 0; i < rows.length && !slow; i += CONC) {
     const part = rows.slice(i, i + CONC);
     const outs = await Promise.all(part.map(async r => {
       let st = null; try { st = r.st ? JSON.parse(r.st) : null; } catch (e) { /* no state */ }
+      if (!st) fresh.add(r.psid);   // never started a profile
       const first = String(r.full_name || (st && st.profile && st.profile.full_name) || '').trim().split(/\s+/)[0] || 'there';
       const out = await fbSendMorning(env, r.psid, { text: fbNudgeText(first, st) }, 'nudge_sent');
       if (out.ok) okPsids.push(r.psid);
@@ -3388,11 +3390,12 @@ async function fbNudgeStep(env, m, inline) {
     last = part[part.length - 1].psid;
   }
   if (okPsids.length) {   // remember who was reminded, and what 1 and 2 mean for them
-    const stamp = Date.now(), menu = JSON.stringify({ map: { '1': 'CONTINUE_PROFILE', '2': 'PROFILE_HELP' }, at: stamp, list: [['Continue my profile', 'CONTINUE_PROFILE'], ['I need help', 'PROFILE_HELP']], extra: [], nudge: true });
+    const stamp = Date.now();
+    const menuOf = fresh => { const one = fresh ? 'START_PROFILE' : 'CONTINUE_PROFILE'; return JSON.stringify({ map: { '1': one, '2': 'PROFILE_HELP' }, at: stamp, list: [[fresh ? 'Create my profile' : 'Continue my profile', one], ['I need help', 'PROFILE_HELP']], extra: [], nudge: true }); };
     try {
       await env.DB.batch(okPsids.flatMap(p => [
         env.DB.prepare('INSERT OR REPLACE INTO fb_nudge (psid, at) VALUES (?, ?)').bind(p, stamp),
-        env.DB.prepare('INSERT OR REPLACE INTO fb_state (psid, st, at) VALUES (?, ?, ?)').bind('menu:' + p, menu, stamp)]));
+        env.DB.prepare('INSERT OR REPLACE INTO fb_state (psid, st, at) VALUES (?, ?, ?)').bind('menu:' + p, menuOf(fresh.has(p)), stamp)]));
     } catch (e) { console.log('fb nudge: write failed', String((e && e.message) || e)); }
   }
   const doneAll = !rows.length || last === rows[rows.length - 1].psid;
@@ -4206,7 +4209,7 @@ async function fbHandleEvent(env, ctx, ev) {
   await ensureFbEvents(env);
   const wasSeen = await env.DB.prepare('SELECT 1 AS x FROM fb_seen WHERE psid = ?').bind(psid).first();
   await env.DB.prepare('INSERT OR REPLACE INTO fb_seen (psid, at) VALUES (?, ?)').bind(psid, Date.now()).run();   // opens Messenger's 24-hour window for the morning message
-  if (!wasSeen) await fbLog(env, psid, 'new_user');
+  if (!wasSeen) { await fbLog(env, psid, 'new_user'); await fbQueueNudge(env, psid, FB_NUDGE_AUTO / 1000); }   // one check an hour later: still no profile, they get a friendly reminder
   const mn0 = st && st.flow === 'onboarding' ? await fbStateGet(env, 'menu:' + psid) : null;
   const nudgeMenu = !!(mn0 && mn0.nudge && Date.now() - (mn0.at || 0) < 26 * 3600000);   // the profile reminder was the last thing sent: its numbers and words count even in the middle of onboarding
   if (nudgeMenu && !payload && text && !/^\d{1,2}$/.test(text.trim())) {
@@ -4225,6 +4228,11 @@ async function fbHandleEvent(env, ctx, ev) {
     if (st.review) { st = fbReviewOf(st); await fbStateSet(env, psid, st); } else { await fbStateClear(env, psid); st = null; }
   }
   { const [kind, detail] = fbClassify(st, text, payload); await fbLog(env, psid, kind, detail); }   // every message or tap is recorded for the admin dashboard
+  if (payload === 'START_PROFILE') {   // from the reminder sent to someone who only said hello
+    await fbStateClear(env, 'menu:' + psid);
+    if (!(st && (st.flow === 'onboarding' || st.flow === 'review'))) return fbStartOnboarding(env, psid);
+    payload = 'CONTINUE_PROFILE';   // they already began meanwhile: carry on, never start over
+  }
   if (payload === 'CONTINUE_PROFILE') {   // from the profile reminder: back to the exact question where the person stopped
     await fbStateClear(env, 'menu:' + psid);
     if (st && st.flow === 'onboarding' && st.Q && st.Q[st.qi]) return fbAsk(env, psid, st.Q[st.qi], fbProgress(st) >= 10 ? `Welcome back 😊 Your profile is ${fbProgress(st)}% complete, let us finish it.` : 'Welcome back 😊 Let us continue.');
