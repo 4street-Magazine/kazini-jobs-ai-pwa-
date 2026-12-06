@@ -1551,7 +1551,7 @@ const MESSENGER_KB = `
 ON FACEBOOK MESSENGER (this conversation is in Messenger, so these facts replace the app tabs and the pricing above)
 - The user chats with Chania AI on Messenger. The menu has these choices: "My Opportunities" (today's matched jobs), "My Insights" (a daily summary of the job market for the user: new matched jobs, skills employers ask for, where the jobs are and job types), "My Career Profile" (view or edit the career profile) and "FAQs".
 - Chania AI hunts for opportunities for the user 24/7, every day, and messages them every morning whenever it finds matches. Do not describe when or how jobs are collected and matched.
-- FREE TRIAL: every new user gets 2 days (48 hours) free, starting the moment they submit their profile. The daily contribution starts when the 48 hours are over.
+- FREE TRIAL: every new user gets 3 days (72 hours) free, starting the moment they submit their profile. The daily contribution starts when the 72 hours are over.
 - PRICING ON MESSENGER: after the free trial, a daily contribution of KSh ${'${KES}'} paid by M-Pesa prompt. It includes all the user's opportunities for today and a CV and cover letter tailored for each opportunity. Nothing is charged on a day with no matches.
 - To pay, the user replies with the number next to "Pay Contribution"; an M-Pesa prompt appears on their phone and they enter their PIN only on that prompt.
 - To apply, the user replies with the number next to "View Job" on a job card and then next to "Apply Job"; the tailored CV and cover letter are sent in the chat.
@@ -3204,7 +3204,7 @@ async function fbSubmit(env, ctx, psid, st) {
   await fbLog(env, psid, 'profile_submitted');
   await fbStateClear(env, psid);
   await fbStateClear(env, 'menu:' + psid);   // the Submit / Edit menu must not outlive the submission
-  await fbText(env, psid, 'Confirmed 🎉\n\nYou have successfully created your career profile! Enjoy your first 2 days free 🎁\n\nGive me a moment while I check the opportunities that match you right now.');
+  await fbText(env, psid, 'Confirmed 🎉\n\nYou have successfully created your career profile! Enjoy your first 3 days free 🎁\n\nGive me a moment while I check the opportunities that match you right now.');
   // New users do not wait for 4 am: matching takes a few seconds after submitting, so check a few times and send what is found.
   for (const wait of (env.FB_POLL_MS ? String(env.FB_POLL_MS).split(',').map(Number) : [3000, 5000, 7000])) {
     await new Promise(r => setTimeout(r, wait));
@@ -3272,9 +3272,9 @@ async function fbFindOpps(env, ctx, psid, st) {
 /* ---------- Messenger daily contribution: one M-PESA payment (DAILY_CONTRIBUTION_KES, default 30) opens all of today's matches,
    with a tailored CV and cover letter for each, for 24 hours. Without PAYSTACK_SECRET_KEY nothing is charged. ---------- */
 const dailyKes = env => Math.max(1, parseInt(env.DAILY_CONTRIBUTION_KES || '30', 10) || 30);
-// Free trial: TRIAL_DAYS (default 2) days of 24 hours each, starting the moment the profile is first submitted (day 1 = the first 24 hours).
-// Submitted on Monday at 10 pm: free until Wednesday at 10 pm, whatever time they signed up.
-const trialDays = env => Math.max(0, parseInt(env.TRIAL_DAYS ?? '2', 10) || 0);
+// Free trial: TRIAL_DAYS (default 3) days of 24 hours each, starting the moment the profile is first submitted (day 1 = the first 24 hours).
+// Submitted on Monday at 10 pm: free until Thursday at 10 pm, whatever time they signed up.
+const trialDays = env => Math.max(0, parseInt(env.TRIAL_DAYS ?? '3', 10) || 0);
 const trialEnd = (env, submittedAt) => submittedAt + trialDays(env) * DAY_MS;
 async function fbOnTrial(env, psid) {
   if (!trialDays(env)) return false;
